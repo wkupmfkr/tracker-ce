@@ -1,6 +1,6 @@
 # JHNY Trkr46 for Polyend Tracker+
 
-[Release / 다운로드](https://github.com/wkupmfkr/tracker-ce/releases/tag/JHNY_Trkr46) · [Changes since Trkr32 / 변경 사항](CHANGELOG-JHNY_Trkr46.md) · [SD ZIP](https://github.com/wkupmfkr/tracker-ce/releases/download/JHNY_Trkr46/TrackerPlus_JHNY_Trkr46_SD.zip)
+[English manual / 영문 매뉴얼](docs/Trkr46) · [Release / 다운로드](https://github.com/wkupmfkr/tracker-ce/releases/tag/JHNY_Trkr46) · [Changes since Trkr32 / 변경 사항](CHANGELOG-JHNY_Trkr46.md) · [SD ZIP](https://github.com/wkupmfkr/tracker-ce/releases/download/JHNY_Trkr46/TrackerPlus_JHNY_Trkr46_SD.zip)
 
 Unofficial Tracker+ firmware based on Tracker CE v1.1.1. Back up your card first. Upgrading from Trkr32 requires the full SD bundle with the new System folder. The release includes the cumulative source patch against v1.1.1.
 
