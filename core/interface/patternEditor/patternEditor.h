@@ -122,6 +122,8 @@ class cPatternEditor : public ModuleBase
     void showPattern(uint8_t forceShow = 0, uint8_t shiftPressed = 0);
     void showLength(uint8_t forceShow = 0);
     void showStep();
+    bool isEditingTrackSpeed() const;
+    void changeTrackSpeed(int16_t value);
 
     void refreshPatternParams();
     void showFxInfo();
@@ -267,7 +269,9 @@ class cPatternEditor : public ModuleBase
     // parametry
     char cTempo[7];
     char cPattern[5];
-    char cLength[5];
+    char cLength[16];
+    char trackLoopLabel[16];
+    bool editTrackLoop = false;
     char cStep[5];
     char cTitlePattern[PATTERN_NAME_LENGTH + 1];
 
@@ -326,6 +330,12 @@ class cPatternEditor : public ModuleBase
     //-------------------------------------------------------
     // popups
     void cancelPopups();
+    void previewInstrumentPad(uint8_t pad, uint8_t state);
+    uint64_t instrumentPickerPads = 0;
+    bool instrumentPickerUsed = false;
+    static constexpr uint8_t kPnemEightTrackColumns = 0b0011;
+    bool pnemWrapTrack(bool right);
+    void pnemTogglePatternView();
 
     uint8_t getStepFx();
     int8_t getStepVol();

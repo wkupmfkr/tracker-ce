@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "core/interfaceMenuPopup.h"
 #include "core/interfacePopups.h"
 #include "instrumentEditor/instrumentEditor.h"
@@ -10,10 +11,13 @@
 #include "core/graphicProcessing.h"
 #include "core/interface.h"
 #include "fileManager.h"
+#include "SliceSplit.h"
+#include <cstdio>
 #include "mtConfig.h"
 #include "mtSliceManager.h"
 #include "VoiceStreamManager.h"
 #include <cmath>
+#include "waveformGrid.h"
 
 #include <cr_section_macros.h>
 
@@ -85,8 +89,179 @@ static void modGranularLoopType(int16_t value);
 
 constexpr uint32_t PLAY_REFRESH_US = 5000;
 
+namespace {
+bool pickingTable = false;
+uint8_t orderWT[kSampleInstrumentsCount], numWT = 0;
+char wtList[64], wtCount[16], fadeLabel[40];
+
+bool wtSource(unsigned slot)
+{
+    if (slot >= kSampleInstrumentsCount) return false;
+    const auto& i = mtProject.instrument[slot];
+    const auto& m = mtProject.sampleMemory[slot];
+    return i.isActive && !m.isStreamed && m.address[0] && i.sample.length >= 2 &&
+           i.sample.length <= kStreamPreCacheFrames;
+}
+
+void drawWT(const char* notice = nullptr)
+{
+    padsBacklight.clearGlobalPads(0,1,1);
+    for (unsigned slot=0; slot<kSampleInstrumentsCount; ++slot)
+        if (wtSource(slot)) padsBacklight.setBackLayer(1, mtConfig.values.padsLightBack, slot);
+    for (unsigned j=0; j<numWT; ++j)
+        padsBacklight.setFrontLayer(1, mtConfig.values.padsLightFront, orderWT[j]);
+
+    std::snprintf(wtCount, sizeof(wtCount), "%u x 512", unsigned(numWT));
+    int used = std::snprintf(wtList, sizeof(wtList), "%s", numWT > 9 ? "... " : "");
+    for (int j = numWT > 9 ? numWT-9 : 0; j<numWT; ++j)
+        used += std::snprintf(wtList+used, sizeof(wtList)-used, "%02u ", orderWT[j]+1u);
+    SP->titleBar->setTitle("WT Builder");
+    display.setControlPosition(SP->label[6], 650, -1);
+    display.setControlSize(SP->label[6], 94, -1);
+    display.setRemoveControlStyle(SP->label[6], controlStyleShowBitmap);
+    display.setRemoveControlStyle(SP->label[5], controlStyleSpecialFx2);
+    display.setControlHide(SP->frameControl);
+    for (int j = 2; j < 5; ++j) display.setControlHide(SP->label[j]);
+    static const char* const text[] = { "Undo", "Clear", "", "", "", "Waves", "Cancel", "Build" };
+    for (int j : {0,1,5,6,7})
+    {
+        auto handle = SP->label[j];
+        display.setControlValue(handle, 0);
+        display.setControlText(handle, text[j]);
+        display.setControlText2(handle, j == 5 ? wtCount : "");
+        display.setControlShow(handle);
+        display.refreshControl(handle);
+    }
+    mtPopups.showInfoPopup(notice ? notice : "Select slots in order",
+                           numWT ? wtList : "Pads 01-48 / two or more");
+    display.synchronizeRefresh();
+}
+
+void wtPad(uint8_t slot, uint8_t state, int16_t)
+{
+    if (!pickingTable || state != buttonPress || slot >= kSampleInstrumentsCount) return;
+    for (int j=0; j<numWT; ++j)
+    {
+        if (orderWT[j] != slot) continue;
+        for (int k=j+1; k<numWT; ++k) orderWT[k-1] = orderWT[k];
+        --numWT;
+        drawWT();
+        return;
+    }
+    if (!wtSource(slot)) { drawWT("Use a short RAM sample"); return; }
+    if (numWT >= kSampleInstrumentsCount-1) { drawWT("Leave one empty slot"); return; }
+    orderWT[numWT++] = slot;
+    drawWT();
+}
+
+void wtCancel()
+{
+    pickingTable = false;
+    mtPopups.hideInfoPopup();
+    SP->ip->clearAll();
+    SP->start(0);
+}
+
+void wtUndo() { if (numWT) --numWT; drawWT(); }
+void wtClear() { numWT = 0; drawWT(); }
+
+void wtBuild()
+{
+    if (!pickingTable) return;
+    const char* error = sliceSplit.beginTable(orderWT, numWT);
+    if (error) { drawWT(error); return; }
+    pickingTable = false;
+    mtPopups.hideInfoPopup();
+    SP->splitInProgress = true;
+    SP->ip->blockAllInputs();
+    mtPopups.showProgressPopup("Building wavetable...");
+}
+
+void openWT()
+{
+    if (sequencer.getSeqState() != Sequencer::SEQ_STATE_STOP || sequencer.isRec())
+    { mtPopups.show(0, "Stop playback and recording"); return; }
+    if (newFileManager.getCurrentOperation() != fmNoOperation || SP->splitInProgress)
+    { mtPopups.show(0, "Wait for file operations"); return; }
+    SP->cancelMultiFrame();
+    SP->clearAllNodes();
+    SP->clearDisplayedTrack();
+    sequencer.stopManualNotes();
+    pickingTable = true;
+    numWT = 0;
+    SP->ip->clearAll();
+    SP->ip->setPadsGlobal(wtPad);
+    SP->ip->setButtonObj(interfaceButton0, buttonPress, wtUndo);
+    SP->ip->setButtonObj(interfaceButton1, buttonPress, wtClear);
+    SP->ip->setButtonObj(interfaceButton6, buttonPress, wtCancel);
+    SP->ip->setButtonObj(interfaceButton7, buttonPress, wtBuild);
+    drawWT();
+}
+
+bool inLoop()
+{
+    return SP->editorInstrument && (SP->editorInstrument->playMode == playModeLoopForward ||
+                                    SP->editorInstrument->playMode == playModeLoopBackward);
+}
+
+void editFade(int direction, bool reset = false)
+{
+    const unsigned idx = mtProject.values.lastUsedInstrument;
+    if (!inLoop() || idx >= kSampleInstrumentsCount || SP->editorInstrument != &mtProject.instrument[idx]) return;
+    auto& inst = *SP->editorInstrument;
+    if (mtProject.sampleMemory[idx].isStreamed || inst.cycleTuned())
+    {
+        mtPopups.show(0, inst.cycleTuned() ? "Auto C3 bypasses fade" : "Crossfade needs RAM");
+        return;
+    }
+    int ms = inst.loopCrossfadeMs();
+    const int x = direction < 0 ? ms-1 : ms;
+    const int step = x < 100 ? 1 : x < 1000 ? 10 : 100;
+    const int next = reset ? 0 : clamp<int>(ms + (direction>0 ? step : direction<0 ? -step : 0),
+                                           0, strInstrument::kLoopCrossfadeMaxMs);
+    if (next != ms)
+    {
+        inst.setLoopCrossfadeMs(next);
+        newFileManager.setInstrumentStructChanged(idx);
+    }
+    std::snprintf(fadeLabel, sizeof(fadeLabel), "Crossfade %d.%03d s", next/1000, next%1000);
+    SP->titleBar->setTitle(fadeLabel);
+    if (direction || reset) mtPopups.show(0, fadeLabel);
+}
+} // namespace
+
 void cSamplePlayback::update()
 {
+    if (pickingTable) return;
+    if (splitInProgress) {
+        if (sliceSplit.busy()) {
+            mtPopups.changePopupProgress(sliceSplit.progress());
+            return;
+        }
+        splitInProgress = false;
+        mtPopups.hideProgressPopup();
+        ip->unblockAllInputs();
+        refreshSpectrum = refreshPoints = refreshSlicePoints = 1;
+        if (sliceSplit.tableSlot() >= 0)
+        {
+            const int slot = sliceSplit.tableSlot();
+            if (!sliceSplit.result) mtProject.values.lastUsedInstrument = slot;
+            ip->clearAll();
+            start(0);
+            if (sliceSplit.result) mtPopups.showInfoPopup("WT Builder", sliceSplit.result);
+            else
+            {
+                std::snprintf(splitMessage, sizeof(splitMessage), "Slot %02d / %d x 512", slot+1, int(numWT));
+                mtPopups.showInfoPopup(splitMessage, "Save project to keep it");
+            }
+            return;
+        }
+        if (sliceSplit.result) mtPopups.showInfoPopup("Split stopped", sliceSplit.result);
+        else {
+            std::snprintf(splitMessage, sizeof(splitMessage), "Created %d one-shot instruments", sliceSplit.count);
+            mtPopups.showInfoPopup(splitMessage, "Save your project to keep them");
+        }
+    }
     refreshLiveParams();
 
     // A MIDI or synth instrument has no waveform; the request waits for a sample instrument.
@@ -232,6 +407,8 @@ void cSamplePlayback::start(uint32_t options)
                 selectedPlace = 2;
             else if (selectedPlace == 5)
                 selectedPlace = 6;
+            currentEnvelopeWtPos = editorInstrument->wtBase();
+            refreshWavetablePosition = 0;
             wavetableWindowsCounter = convertWavetableWindowsSizeToCounter(
               mtProject.instrument[mtProject.values.lastUsedInstrument]
                 .sample.wavetable_window_size);
@@ -335,6 +512,7 @@ void cSamplePlayback::start(uint32_t options)
 
 void cSamplePlayback::stop()
 {
+    pickingTable = false;
     mtPopups.hideInfoPopup();
 
     if (mtPopups.isNoteKeyboardPopupActive())
@@ -403,6 +581,7 @@ void cSamplePlayback::setAutoSlicePopupFunct()
 
 void cSamplePlayback::processPoints()
 {
+    display.setControlValue(pointsControl, tempoGridEnabled ? waveformGrid::packed(samplePosToTime(editorInstrument->sample.length), mtProject.values.globalTempo, zoom.zoomStart, zoom.zoomWidth) : 0);
     points.pointsType = editorInstrument->playMode;
 
     if (editorInstrument->startPoint >= zoom.zoomStart &&
@@ -442,6 +621,7 @@ void cSamplePlayback::processPoints()
 
 void cSamplePlayback::processSlicePoints()
 {
+    display.setControlValue(slicePointsControl, tempoGridEnabled ? waveformGrid::packed(samplePosToTime(editorInstrument->sample.length), mtProject.values.globalTempo, zoom.zoomStart, zoom.zoomWidth) : 0);
     slicePoints.sliceCount = editorInstrument->sliceNumber;
     slicePoints.selected = editorInstrument->selectedSlice;
 
@@ -608,7 +788,7 @@ void cSamplePlayback::onEndTrackDisplay()
 
     if (editorInstrument->playMode == playModeWavetable)
     {
-        currentEnvelopeWtPos = editorInstrument->wavetableCurrentWindow;
+        currentEnvelopeWtPos = editorInstrument->wtBase();
         showWavetablePosition();
         processWavetableCursor(currentEnvelopeWtPos);
     }
@@ -683,12 +863,13 @@ void cSamplePlayback::lightUpPadBoard()
     }
 
     bool isBeatSlice =
+      mtProject.values.lastUsedInstrument < kSampleInstrumentsCount &&
       mtProject.instrument[mtProject.values.lastUsedInstrument].playMode == playModeBeatSlice;
 
     if (isBeatSlice && mtProject.instrument[mtProject.values.lastUsedInstrument].sliceNumber > 0)
     {
         for (uint8_t pad = 0;
-             pad < mtProject.instrument[mtProject.values.lastUsedInstrument].sliceNumber;
+             pad < interfacePadsCount && pad < mtProject.instrument[mtProject.values.lastUsedInstrument].sliceNumber;
              pad++)
         {
             padsBacklight.setBackLayer(1, mtConfig.values.padsLightBack, pad);
@@ -766,6 +947,38 @@ static void functPads(uint8_t pad, uint8_t state, int16_t velo)
 
 static void functButton0(uint8_t state)
 {
+    static bool tuningPress = false;
+    if (state == buttonRelease && tuningPress) { tuningPress = false; return; }
+    if (state == buttonPress)
+    {
+        tuningPress = false;
+        if (!SP->editorInstrument) return;
+        auto& inst = *SP->editorInstrument;
+        if (inst.cycleLoop() && SP->buttons->isButtonPressed(interfaceButtonShift))
+        {
+            tuningPress = true;
+            const unsigned idx = mtProject.values.lastUsedInstrument;
+            if (idx >= kSampleInstrumentsCount || !inst.isActive || &inst != &mtProject.instrument[idx]) return;
+            if (!inst.cycleTuned() && mtProject.sampleMemory[idx].isStreamed)
+            {
+                mtPopups.show(0, "Auto Tune needs RAM");
+                return;
+            }
+            if (!inst.cycleTuned() && (inst.loopPoint2 <= inst.loopPoint1 ||
+                (uint64_t(inst.loopPoint2-inst.loopPoint1)*inst.sample.length < MAX_16BIT &&
+                 inst.sample.length > 2) || inst.sample.length < 2))
+            {
+                mtPopups.show(0, "Loop too short");
+                return;
+            }
+            inst.setCycleTuned(!inst.cycleTuned());
+            newFileManager.setInstrumentStructChanged(idx);
+            SP->showDefaultScreen();
+            SP->showTitleBar();
+            mtPopups.show(0, inst.cycleTuned() ? "Auto Tune C3 on" : "Auto Tune off");
+            return;
+        }
+    }
     if ((SP->editorInstrument->playMode == playModeBeatSlice) ||
         (SP->editorInstrument->playMode == playModeSlice))
     {
@@ -786,11 +999,11 @@ static void functButton0(uint8_t state)
 
     if (state == buttonPress)
     {
-        SP->noteOnHandle(Sequencer::GRID_OUTSIDE_PATTERN, 60, 127, INTERFACE_BUTTON_PREVIEW);
+        SP->noteOnHandle(Sequencer::GRID_OUTSIDE_PATTERN, (SP->editorInstrument->cycleLoop() && SP->editorInstrument->cycleTuned()) ? 36 : 60 - SP->editorInstrument->sampleRootOffset(), 127, INTERFACE_BUTTON_PREVIEW);
     }
     else if (state == buttonRelease)
     {
-        SP->noteOffHandle(Sequencer::GRID_OUTSIDE_PATTERN, 60, 0, INTERFACE_BUTTON_PREVIEW);
+        SP->noteOffHandle(Sequencer::GRID_OUTSIDE_PATTERN, (SP->editorInstrument->cycleLoop() && SP->editorInstrument->cycleTuned()) ? 36 : 60 - SP->editorInstrument->sampleRootOffset(), 0, INTERFACE_BUTTON_PREVIEW);
     }
 }
 
@@ -1015,6 +1228,17 @@ static void functButton3(uint8_t state)
     }
     else if (SP->editorInstrument->playMode == playModeWavetable)
     {
+        if (state == buttonPress)
+        {
+            auto& inst = *SP->editorInstrument;
+            const bool linear = inst.linearWT();
+            if (linear && inst.sample.morphPercent >= 50 && inst.wavetableCurrentWindow < inst.wtLast())
+                ++inst.wavetableCurrentWindow;
+            inst.setLinearWT(!linear);
+            SP->selectedPlace = 1;
+            modWavetablePostion(0);
+            SP->activateLabelsBorder();
+        }
         return;
     }
     else if (SP->editorInstrument->playMode == playModeSingleShot)
@@ -1089,9 +1313,19 @@ static void functButton4(uint8_t state)
     {
         if (SP->sliceScreenMode2)
         {
+            if (state == buttonPress && SP->editorInstrument->playMode == playModeBeatSlice) {
+                const char* error = sliceSplit.begin(mtProject.values.lastUsedInstrument);
+                if (error) mtPopups.showInfoPopup("Cannot split slices", error);
+                else {
+                    SP->splitInProgress = true;
+                    SP->ip->blockAllInputs();
+                    mtPopups.showProgressPopup("Splitting to empty slots...");
+                }
+            }
             return;
         }
 
+        if (state == buttonPress && SP->buttons->isButtonPressed(interfaceButtonShift)) { SP->toggleTempoGrid(); return; }
         if (state == buttonPress || state == UINT8_MAX)
         {
             // zoom
@@ -1196,6 +1430,7 @@ static void functButton5()
         return;
     }
 
+    if (SP->buttons->isButtonPressed(interfaceButtonShift)) { SP->toggleTempoGrid(); return; }
     // zoom
     SP->cancelMultiFrame();
     SP->clearAllNodes();
@@ -1210,6 +1445,7 @@ static void functButton5()
 
 static void functPlayMode(uint8_t button)
 {
+    if (SP->buttons->isButtonPressed(interfaceButtonShift)) { openWT(); return; }
     SP->cancelMultiFrame();
     SP->clearAllNodes();
 
@@ -1235,6 +1471,12 @@ static void functPlayMode(uint8_t button)
 
 static void functEncoder(int16_t value)
 {
+    if (inLoop() && SP->buttons->isButtonPressed(interfaceButtonShift) &&
+        !mtPopups.isNoteKeyboardPopupActive() && !SP->frameData.multiSelActiveNum)
+    {
+        editFade(value);
+        return;
+    }
     if (SP->frameData.multiSelActiveNum != 0)
     {
         SP->stepThroughNodes(value);
@@ -1256,7 +1498,10 @@ static void functEncoder(int16_t value)
             {
                 if (SP->loadedInstrumentType == mtSampleTypeWavetable)
                 {
-                    modWavetablePostion(value);
+                    if (SP->editorInstrument->linearWT() &&
+                        SP->buttons->isButtonPressed(interfaceButtonShift))
+                        modWavetablePostion(value > 0 ? 100 : value < 0 ? -100 : 0);
+                    else modWavetablePostion(value);
                 }
                 else if (SP->loadedInstrumentType == mtSampleTypeWaveFile)
                 {
@@ -2205,7 +2450,10 @@ static void modLoopPoint2(int16_t value)
 
 void cSamplePlayback::processWavetableCursor(uint32_t position)
 {
-    wtPosition.position = position;
+    // Cursor uses hundredths of a window, including automation.
+    const auto& inst = *SP->editorInstrument;
+    const float shown = refreshWavetablePosition ? currentEnvelopeWtPos : inst.wtBase();
+    wtPosition.position = inst.linearWT() ? uint32_t(inst.wtClamp(shown)*100.f+.5f) : position*100u;
     wtPosition.window = SP->editorInstrument->sample.wavetable_window_size;
     wtPosition.positionMax = SP->editorInstrument->sample.wavetableWindowNumber;
 
@@ -2214,7 +2462,15 @@ void cSamplePlayback::processWavetableCursor(uint32_t position)
 
 static void modWavetablePostion(int32_t value)
 {
-    if ((int32_t)(SP->editorInstrument->wavetableCurrentWindow + value) < 0)
+    auto& inst = *SP->editorInstrument;
+    if (inst.linearWT())
+    {
+        const int pos = int(inst.wtBase()*100.f+.5f);
+        const int next = std::clamp<int>(pos+int(value), 0, int(inst.wtLast())*100);
+        inst.wavetableCurrentWindow = next / 100;
+        inst.sample.morphPercent = next % 100;
+    }
+    else if ((int32_t)(SP->editorInstrument->wavetableCurrentWindow + value) < 0)
         SP->editorInstrument->wavetableCurrentWindow = 0;
     else if ((SP->editorInstrument->wavetableCurrentWindow + value) >
              (SP->editorInstrument->sample.wavetableWindowNumber - 1))
@@ -2235,7 +2491,7 @@ static void modWavetablePostion(int32_t value)
 
     if (isParamVisible)
     {
-        SP->currentEnvelopeWtPos = SP->editorInstrument->wavetableCurrentWindow;
+        SP->currentEnvelopeWtPos = SP->editorInstrument->wtBase();
         SP->processWavetableCursor(SP->editorInstrument->wavetableCurrentWindow);
         SP->showWavetablePosition();
         SP->refreshSpectrum = 1;
@@ -2274,6 +2530,7 @@ static void modWavetableWindowSize(int16_t value)
 
     localDif = lastWavetableWindowsCounter - SP->wavetableWindowsCounter;
 
+    if (localDif && SP->editorInstrument->linearWT()) SP->editorInstrument->sample.morphPercent = 0;
     if (localDif > 0)
         SP->editorInstrument->wavetableCurrentWindow <<= localDif;
     else if (localDif < 0)
@@ -2305,6 +2562,7 @@ static void modWavetableWindowSize(int16_t value)
     if (isParamVisible)
     {
         SP->processWavetableCursor(SP->editorInstrument->wavetableCurrentWindow);
+        SP->currentEnvelopeWtPos = SP->editorInstrument->wtBase();
         SP->showWavetableWindowSize();
         SP->refreshSpectrum = 1;
     }
@@ -2978,13 +3236,14 @@ void cSamplePlayback::setDefaultEqualSliceNumber()
 void cSamplePlayback::setDefaultWavetablePosition()
 {
     SP->editorInstrument->wavetableCurrentWindow = defaultInstrumentParams.wavetableCurrentWindow;
+    if (SP->editorInstrument->linearWT()) SP->editorInstrument->sample.morphPercent = 0;
 
     for (uint8_t i = 0; i < 8; i++)
     {
         instrumentPlayer[i].setRefreshBit(WT_POS_SEND_MASK);
     }
 
-    SP->currentEnvelopeWtPos = SP->editorInstrument->wavetableCurrentWindow;
+    SP->currentEnvelopeWtPos = SP->editorInstrument->wtBase();
     SP->processWavetableCursor(SP->editorInstrument->wavetableCurrentWindow);
     SP->showWavetablePosition();
     SP->refreshSpectrum = 1;
@@ -3017,6 +3276,7 @@ void cSamplePlayback::setDefaultWavetableWindow()
 
     localDif = lastWavetableWindowsCounter - SP->wavetableWindowsCounter;
 
+    if (localDif && SP->editorInstrument->linearWT()) SP->editorInstrument->sample.morphPercent = 0;
     if (localDif > 0)
         SP->editorInstrument->wavetableCurrentWindow <<= localDif;
     else if (localDif < 0)
@@ -3144,6 +3404,13 @@ static void functInsert()
 
 static void functShift(uint8_t state)
 {
+    if (inLoop() && !mtPopups.isNoteKeyboardPopupActive())
+    {
+        if (state == buttonPress && !SP->editorInstrument->cycleTuned() &&
+            mtProject.values.lastUsedInstrument < kSampleInstrumentsCount &&
+            !mtProject.sampleMemory[mtProject.values.lastUsedInstrument].isStreamed) editFade(0);
+        else if (state == buttonRelease) SP->showTitleBar();
+    }
     if (state == buttonPress)
     {
         if (mtPopups.isNoteKeyboardPopupActive())
@@ -3162,6 +3429,11 @@ static void functShift(uint8_t state)
 
 static void functDelete()
 {
+    if (inLoop() && SP->buttons->isButtonPressed(interfaceButtonShift))
+    {
+        editFade(0, true);
+        return;
+    }
     if (SP->editorInstrument->playMode == playModeSlice ||
         SP->editorInstrument->playMode == playModeBeatSlice)
 
@@ -3368,6 +3640,11 @@ int cSamplePlayback::getControlChangeDelta(ParamsCC param, int cc_value)
         case kWavetablePosition_GranularPosition:
             if (editorInstrument->playMode == instrumentPlayMode::playModeWavetable)
             {
+                if (editorInstrument->linearWT())
+                {
+                    const float position = editorInstrument->wtLast() * cc_value / 127.f;
+                    return int(position*100.f+.5f) - int(editorInstrument->wtBase()*100.f+.5f);
+                }
                 int destValue = mapClamped<int>(
                   cc_value, 0, 127, 0, SP->editorInstrument->sample.wavetableWindowNumber - 1);
 
@@ -3489,3 +3766,5 @@ static void functMenu(uint8_t state)
         mtMenuPopup.hideModulePopup(SP);
     }
 }
+
+void cSamplePlayback::toggleTempoGrid() { tempoGridEnabled = !tempoGridEnabled; refreshPoints = refreshSlicePoints = 1; showDefaultScreen(); }

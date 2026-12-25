@@ -1,3 +1,6 @@
+#include "mtMidi.h"
+#include "Audio.h"
+#include <cstdio>
 
 #include "mtStructs.h"
 
@@ -98,6 +101,14 @@ void cPerformEngine::forceSaveConfig()
 
 const char* cPerformEngine::getSlotFxName(uint8_t slot)
 {
+    if (isDirect(slot))
+    {
+        static char names[12][20];
+        const int16_t* words = slotRowToValue + slot*4;
+        std::snprintf(names[slot], sizeof(names[slot]), "Direct CH%d CC%d",
+                      1 + ((uint16_t(words[0]) >> 8) & 15), (uint16_t(words[1]) >> 8) & 127);
+        return names[slot];
+    }
     return fxList[slotToFx[slot]]->name;
 }
 
@@ -132,15 +143,39 @@ void cPerformEngine::loadSelectedValuesToTempValues()
 {
     for (uint8_t slot = 0; slot < 12; slot++)
     {
-        if (slotToRow[slot] > 0)
+        if (slotToRow[slot] > 0 || topRowIsValue(slot)) // PNEM: a top row with a value of its own
         {
-            slotsTempValues[slot] = *(slotRowToValue + (slot * 4) + slotToRow[slot]);
+            slotsTempValues[slot] = padValue(slot, slotToRow[slot]);
         }
         else
         {
             slotsTempValues[slot] = 0;
         }
     }
+}
+
+// PNEM: a top row with a value of its own (MIDI CC A-F: what "---" goes back to)
+bool cPerformEngine::topRowIsValue(uint8_t slot) const
+{
+    return slot < 12 && slotToFx[slot] != 0 && slotToFx[slot] < fxCount &&
+           fxList[slotToFx[slot]]->setup->topRowIsValue;
+}
+
+bool cPerformEngine::fxTopRowIsValue(uint8_t fxId) const
+{
+    return fxId != 0 && fxId < fxCount && fxList[fxId]->setup->topRowIsValue;
+}
+
+int16_t cPerformEngine::topRowValue(uint8_t fxId) const
+{
+    for (uint8_t slot = 0; slot < 12; slot++)
+    {
+        if (slotToFx[slot] == fxId && topRowIsValue(slot))
+        {
+            return *(slotRowToValue + (slot * 4));
+        }
+    }
+    return 0;
 }
 
 void cPerformEngine::toggleTrackState(uint8_t track)
@@ -185,6 +220,17 @@ void cPerformEngine::fillSlotFxValue(uint8_t slot, uint8_t row, char* value)
     constexpr uint8_t CC_MODE_ROW = 4;
     int16_t fx_value = 0;
 
+    // PNEM: Performance scenes: the column's values hold the scenes; it shows its labels
+    if (isSceneSlot(slot))
+    {
+        const fxSetup* scene_setup = fxList[slotToFx[slot]]->setup;
+        if (row < 4)
+            strncpy(value, scene_setup->alternativeValuesLabels + scene_setup->alternativeValuesLabelsLength * row, 7);
+        else
+            strcpy(value, "---");
+        return;
+    }
+
     if (row == CC_MODE_ROW)
     {
         fx_value = slotToCCValue[slot];
@@ -220,8 +266,7 @@ void cPerformEngine::fillSlotFxValue(uint8_t slot, uint8_t row, char* value)
           (row ==
            slotToRow[slot]) // ten zapis ustawia na start zaznaczone wartosci  fxow z tempValues
             ? slotsTempValues[slot] // zamiast poprawnych;
-            : *(slotRowToValue + (slot * 4) +
-                row); // wymaga wczesniejszego wypelnienia slotsTempValues poprawnymi wartosciami
+            : padValue(slot, row); // wymaga wczesniejszego wypelnienia slotsTempValues poprawnymi wartosciami
     }
 
     if (fxList[slotToFx[slot]]->setup->alternativeValuesLabels == nullptr)
@@ -266,6 +311,7 @@ void cPerformEngine::setSlotState(uint8_t slot, uint8_t state)
 
 void cPerformEngine::resetAllFx()
 {
+    for (uint8_t i = 0; i < 12; ++i) releaseDirect(i);
     for (uint8_t fx = 0; fx < fxCount; fx++)
     {
         if (fxList[fx]->setup->isGlobalFx)
@@ -297,6 +343,7 @@ void cPerformEngine::resetFxOnTrack(uint8_t fx, uint8_t track)
 
 void cPerformEngine::resetSlotFx(uint8_t slot)
 {
+    if (isDirect(slot)) { releaseDirect(slot); return; }
     if (slot >= 12)
         return;
 
@@ -388,7 +435,8 @@ void cPerformEngine::loadSlotFxValues(uint8_t slot)
 
     if (slotToRow[slot] == 0)
     {
-        slotsTempValues[slot] = 0;
+        // PNEM: a top row with a value of its own shows it (and the encoder starts from it)
+        slotsTempValues[slot] = topRowIsValue(slot) ? padValue(slot, 0) : 0;
         resetSlotFx(slot);
         return;
     }
@@ -400,7 +448,7 @@ void cPerformEngine::loadSlotFxValues(uint8_t slot)
         return;
     }
 
-    slotsTempValues[slot] = *(slotRowToValue + (slot * 4) + slotToRow[slot]);
+    slotsTempValues[slot] = padValue(slot, slotToRow[slot]);
 
     int fxIdx = slotToFx[slot];
     if (fxIdx == 0)
@@ -411,7 +459,8 @@ void cPerformEngine::loadSlotFxValues(uint8_t slot)
     if (fxList[fxIdx]->setup->isGlobalFx)
     {
         int newValue = slotsTempValues[slot];
-        loadGlobalFxValue(fxIdx, newValue);
+        if (isDirect(slot)) sendDirect(slot, newValue);
+        else loadGlobalFxValue(fxIdx, newValue);
     }
     else
     {
@@ -430,6 +479,8 @@ void cPerformEngine::loadCCValuesOnAffectedTracks(uint8_t slot)
 {
     if (!slotToActiveCC[slot])
         return;
+    if (isSceneSlot(slot)) // PNEM: Performance scenes don't follow MIDI CC
+        return;
 
     resetOtherSlotsWithSameFx(slot);
     resetSlotsWithBlockedFx(slot);
@@ -446,7 +497,8 @@ void cPerformEngine::loadCCValuesOnAffectedTracks(uint8_t slot)
     if (fxList[fxIdx]->setup->isGlobalFx)
     {
         int newValue = slotsTempValues[slot];
-        loadGlobalFxValue(fxIdx, newValue);
+        if (isDirect(slot)) sendDirect(slot, newValue);
+        else loadGlobalFxValue(fxIdx, newValue);
     }
     else
     {
@@ -463,6 +515,7 @@ void cPerformEngine::loadCCValuesOnAffectedTracks(uint8_t slot)
 
 void cPerformEngine::resetOtherSlotsWithSameFx(uint8_t slot)
 {
+    if (isDirect(slot)) return;
     for (uint8_t s = 0; s < 12; s++)
     {
         if (s == slot)
@@ -513,6 +566,8 @@ void cPerformEngine::changeSlotFxValue(uint8_t slot, int16_t value)
         return;
     if (!slotsState[slot])
         return;
+    if (isSceneSlot(slot)) // PNEM: Performance scenes: no value to change
+        return;
     // if(slotToRow[slot] == 0) return; // pierwszy tez modyfikujemy (od 1.1.17 ?)
 
     uint8_t fxIdx = slotToFx[slot];
@@ -532,10 +587,12 @@ void cPerformEngine::changeSlotFxValue(uint8_t slot, int16_t value)
         slotsTempValues[slot] += value;
 
     // The CC row (4) has no place in the table of saved values.
-    bool rowIsSaved = slotToRow[slot] > 0 && slotToRow[slot] < 4;
+    // PNEM: the top row is saved too when it has a value of its own (MIDI CC rest value)
+    bool rowIsSaved = (slotToRow[slot] > 0 || topRowIsValue(slot)) && slotToRow[slot] < 4;
     if (editState && rowIsSaved) // zapis jesli edit mode, tylko jesli nie pierwszy wiersz
     {
-        *(slotRowToValue + (slot * 4) + slotToRow[slot]) = slotsTempValues[slot];
+        auto& word = slotRowToValue[slot * 4 + slotToRow[slot]];
+        word = isDirect(slot) ? (word & 0x7f00) | slotsTempValues[slot] : slotsTempValues[slot];
         if (sourceDataSaveFunct != nullptr)
             sourceDataSaveFunct();
     }
@@ -543,7 +600,8 @@ void cPerformEngine::changeSlotFxValue(uint8_t slot, int16_t value)
     if (fxList[fxIdx]->setup->isGlobalFx)
     {
         int newValue = slotsTempValues[slot];
-        loadGlobalFxValue(fxIdx, newValue);
+        if (isDirect(slot)) sendDirect(slot, newValue);
+        else loadGlobalFxValue(fxIdx, newValue);
     }
     else
     {
@@ -559,6 +617,8 @@ void cPerformEngine::changeSlotFxValue(uint8_t slot, int16_t value)
 
 void cPerformEngine::changeSlotFx(uint8_t slot, int8_t change)
 {
+    releaseDirect(slot);
+    clearCC(slot);
     uint8_t fx = slotToFx[slot];
 
     if (slotToRow[slot] > 0)
@@ -592,6 +652,12 @@ void cPerformEngine::changeSlotFx(uint8_t slot, int8_t change)
     slotToRow[slot] = 0;
     slotsTempValues[slot] = 0;
     slotToFx[slot] = fx;
+    if (isDirect(slot)) slotRowToValue[slot * 4 + 1] = 74 << 8;
+
+    // PNEM: Performance scenes: a new type starts with empty scenes
+    clearSceneBits(slot);
+    if (sceneEditSlot == slot)
+        sceneEditSlot = -1;
 
     if (sourceDataSaveFunct != nullptr)
         sourceDataSaveFunct();
@@ -599,6 +665,16 @@ void cPerformEngine::changeSlotFx(uint8_t slot, int8_t change)
 
 void cPerformEngine::swapSlotFx(uint8_t slotFrom, uint8_t slotTo)
 {
+    // PNEM: Performance scenes: a scene column takes its scenes along (by column number)
+    SceneCopy scenesFrom, scenesTo;
+    const bool sceneFrom = isSceneSlot(slotFrom);
+    const bool sceneTo = isSceneSlot(slotTo);
+    if (sceneFrom)
+        readScenes(slotFrom, scenesFrom);
+    if (sceneTo)
+        readScenes(slotTo, scenesTo);
+    sceneEditSlot = -1;
+
     int16_t temp_to1 = *(slotRowToValue + (4 * slotTo) + 0);
     int16_t temp_to2 = *(slotRowToValue + (4 * slotTo) + 1);
     int16_t temp_to3 = *(slotRowToValue + (4 * slotTo) + 2);
@@ -618,12 +694,19 @@ void cPerformEngine::swapSlotFx(uint8_t slotFrom, uint8_t slotTo)
     slotToFx[slotTo] = slotToFx[slotFrom];
     slotToFx[slotFrom] = temp_to_fx;
 
+    clearSceneBits(slotFrom);
+    clearSceneBits(slotTo);
+    if (sceneFrom)
+        writeScenes(slotTo, scenesFrom);
+    if (sceneTo)
+        writeScenes(slotFrom, scenesTo);
     // The selected row, the value in use and the CC state belong to the FX and move with
     // it. Left behind, they would be applied to the other FX, whose range can be different.
     std::swap(slotToRow[slotTo], slotToRow[slotFrom]);
     std::swap(slotsTempValues[slotTo], slotsTempValues[slotFrom]);
     std::swap(slotToActiveCC[slotTo], slotToActiveCC[slotFrom]);
     std::swap(slotToCCValue[slotTo], slotToCCValue[slotFrom]);
+    std::swap(directLast[slotTo], directLast[slotFrom]);
 
     if (sourceDataSaveFunct != nullptr)
         sourceDataSaveFunct();
@@ -646,13 +729,28 @@ void cPerformEngine::pasteSlotFx(uint8_t slot)
     if (!isSlotCopied)
         return;
 
+    releaseDirect(slot);
+    clearCC(slot);
+    // PNEM: Performance scenes: a pasted scene column gets the scenes (by column number)
+    SceneCopy scenes;
+    const bool sceneCopied = isSceneSlot(slotCopied);
+    if (sceneCopied)
+        readScenes(slotCopied, scenes);
+    if (sceneEditSlot == slot)
+        sceneEditSlot = -1;
+
     *(slotRowToValue + (4 * slot) + 0) = *(slotRowToValue + (4 * slotCopied) + 0);
     *(slotRowToValue + (4 * slot) + 1) = *(slotRowToValue + (4 * slotCopied) + 1);
     *(slotRowToValue + (4 * slot) + 2) = *(slotRowToValue + (4 * slotCopied) + 2);
     *(slotRowToValue + (4 * slot) + 3) = *(slotRowToValue + (4 * slotCopied) + 3);
 
     slotToFx[slot] = slotToFx[slotCopied];
+    slotsTempValues[slot] = topRowIsValue(slot) ? padValue(slot, 0) : 0;
     slotToRow[slot] = 0;
+
+    clearSceneBits(slot);
+    if (sceneCopied)
+        writeScenes(slot, scenes);
 
     if (sourceDataSaveFunct != nullptr)
         sourceDataSaveFunct();
@@ -661,6 +759,7 @@ void cPerformEngine::pasteSlotFx(uint8_t slot)
 // CC mode
 void cPerformEngine::setCCValue(uint8_t value, uint8_t slot)
 {
+    if (isSceneSlot(slot) || isDirect(slot)) return;
     constexpr uint8_t CC_VALUE_MIN = 0;
     constexpr uint8_t CC_VALUE_MAX = 127;
 
@@ -683,4 +782,257 @@ void cPerformEngine::clearCC(uint8_t slot)
 void cPerformEngine::clearCCMode(uint8_t slot)
 {
     slotToActiveCC[slot] = 0;
+}
+
+//##################################################################################################
+// PNEM: Performance scenes
+
+bool cPerformEngine::isSceneSlot(uint8_t slot) const
+{
+    return slot < 12 && slotToFx != nullptr && slotToFx[slot] == performanceSceneFxId;
+}
+
+// A column a scene sets: not the scene column itself, not empty, not another scene column.
+bool cPerformEngine::isSceneEligible(uint8_t sceneSlot, uint8_t column) const
+{
+    return column < 12 && column != sceneSlot && slotToFx[column] != 0 && !isSceneSlot(column);
+}
+
+// Scene scene (0..2), column (0..11, not the scene column): 2 bits at 2 * (scene * 11 + j), j
+// counting the other columns. Bits 0..63 are the scene column's four values, 64..65 trackState.
+uint8_t cPerformEngine::scenePosition(uint8_t sceneSlot, uint8_t scene, uint8_t column) const
+{
+    if (column == sceneSlot || column >= 12 || scene >= 3 || slotExtraBits == nullptr)
+        return 0;
+    const uint32_t bit = 2u * (scene * 11u + (column < sceneSlot ? column : column - 1u));
+    if (bit < 64)
+    {
+        const uint16_t word = (uint16_t) * (slotRowToValue + (sceneSlot * 4) + (bit / 16));
+        return (word >> (bit % 16)) & 3;
+    }
+    return (slotExtraBits[sceneSlot / 4] >> ((sceneSlot % 4) * 2)) & 3;
+}
+
+void cPerformEngine::setScenePosition(uint8_t sceneSlot, uint8_t scene, uint8_t column, uint8_t position)
+{
+    if (column == sceneSlot || column >= 12 || scene >= 3 || slotExtraBits == nullptr)
+        return;
+    position &= 3;
+    const uint32_t bit = 2u * (scene * 11u + (column < sceneSlot ? column : column - 1u));
+    if (bit < 64)
+    {
+        int16_t* value = slotRowToValue + (sceneSlot * 4) + (bit / 16);
+        uint16_t word = (uint16_t)*value;
+        word = (uint16_t)((word & ~(3u << (bit % 16))) | ((uint32_t)position << (bit % 16)));
+        *value = (int16_t)word;
+        return;
+    }
+    const uint8_t shift = (sceneSlot % 4) * 2;
+    slotExtraBits[sceneSlot / 4] =
+      (uint8_t)((slotExtraBits[sceneSlot / 4] & ~(3u << shift)) | (position << shift));
+}
+
+void cPerformEngine::readScenes(uint8_t slot, SceneCopy& copy) const
+{
+    for (uint8_t scene = 0; scene < 3; scene++)
+        for (uint8_t column = 0; column < 12; column++)
+            copy.position[scene][column] = scenePosition(slot, scene, column);
+}
+
+void cPerformEngine::writeScenes(uint8_t slot, const SceneCopy& copy)
+{
+    for (uint8_t row = 0; row < 4; row++)
+        *(slotRowToValue + (slot * 4) + row) = 0;
+    clearSceneBits(slot);
+    for (uint8_t scene = 0; scene < 3; scene++)
+        for (uint8_t column = 0; column < 12; column++)
+            setScenePosition(slot, scene, column, copy.position[scene][column]);
+}
+
+void cPerformEngine::clearSceneBits(uint8_t slot)
+{
+    if (slot >= 12 || slotExtraBits == nullptr)
+        return;
+    slotExtraBits[slot / 4] = (uint8_t)(slotExtraBits[slot / 4] & ~(3u << ((slot % 4) * 2)));
+}
+
+// A column to a row as its pad would put it (the row's effect on, or off at row 0).
+void cPerformEngine::setSlotRowNow(uint8_t slot, uint8_t row)
+{
+    const uint8_t wasHeld = slotsState[slot];
+    setSelectedRow(slot, row);
+    slotsState[slot] = 1;
+    loadSlotFxValues(slot);
+    slotsState[slot] = wasHeld;
+}
+
+// Row 0 (Off) turns every other column off; 1..3 put them where the scene has them. Only
+// columns that change are touched: first the ones going off, then the ones going on (a column
+// going on clears the others of its type).
+void cPerformEngine::applyScene(uint8_t sceneSlot, uint8_t row)
+{
+    for (uint8_t pass = 0; pass < 2; pass++)
+    {
+        for (uint8_t column = 0; column < 12; column++)
+        {
+            if (!isSceneEligible(sceneSlot, column))
+                continue;
+            const uint8_t position = row ? scenePosition(sceneSlot, row - 1, column) : 0;
+            if (position == slotToRow[column] || (pass == 0) != (position == 0))
+                continue;
+            setSlotRowNow(column, position);
+        }
+    }
+}
+
+// Every other column's position into the scene.
+void cPerformEngine::storeScene(uint8_t sceneSlot, uint8_t scene)
+{
+    for (uint8_t column = 0; column < 12; column++)
+    {
+        if (column == sceneSlot)
+            continue;
+        const uint8_t row = slotToRow[column];
+        setScenePosition(sceneSlot, scene, column, isSceneEligible(sceneSlot, column) && row < 4 ? row : 0);
+    }
+    if (sourceDataSaveFunct != nullptr)
+        sourceDataSaveFunct();
+}
+
+void cPerformEngine::scenePadPressed(uint8_t slot, uint8_t row)
+{
+    if (!isSceneSlot(slot) || row > 3)
+        return;
+
+    if (editState)
+    {
+        sceneEditSlot = row > 0 ? (int8_t)slot : -1;
+        sceneEditIdx = row > 0 ? row - 1 : 0;
+    }
+    applyScene(slot, row);
+
+    // Held: the encoder moves what the scene turned on (Off: every column at its top pad), as
+    // CE moves a held pad's effect. Not in Rec, where the encoder would change the values.
+    if (editState)
+        return;
+    for (uint8_t column = 0; column < 12; column++)
+    {
+        if (!isSceneEligible(slot, column))
+            continue;
+        const bool moves = row ? scenePosition(slot, row - 1, column) > 0 : slotToRow[column] == 0;
+        if (moves)
+        {
+            sceneHeld[column] = true;
+            slotsState[column] = 1;
+        }
+    }
+}
+
+void cPerformEngine::scenePadReleased(uint8_t slot)
+{
+    (void)slot;
+    for (uint8_t column = 0; column < 12; column++)
+    {
+        if (!sceneHeld[column])
+            continue;
+        sceneHeld[column] = false;
+        // back to the Rec value, or off, if the encoder moved it
+        const int16_t recValue =
+          padValue(column, slotToRow[column]);
+        if (slotsTempValues[column] != recValue)
+        {
+            slotsState[column] = 1;
+            loadSlotFxValues(column);
+        }
+        slotsState[column] = 0;
+    }
+}
+
+void cPerformEngine::otherPadPressed(uint8_t slot)
+{
+    if (!editState || sceneEditSlot < 0 || !isSceneSlot(sceneEditSlot) || slot == sceneEditSlot ||
+        isSceneSlot(slot))
+        return;
+    storeScene(sceneEditSlot, sceneEditIdx);
+}
+
+void cPerformEngine::sceneEditBegin()
+{
+    sceneEditSlot = -1;
+    for (uint8_t slot = 0; slot < 12; slot++)
+    {
+        if (isSceneSlot(slot) && slotToRow[slot] >= 1 && slotToRow[slot] <= 3)
+        {
+            sceneEditSlot = slot;
+            sceneEditIdx = slotToRow[slot] - 1;
+            return;
+        }
+    }
+}
+
+void cPerformEngine::sceneEditEnd()
+{
+    sceneEditSlot = -1;
+}
+
+uint8_t cPerformEngine::sceneEditNumber() const
+{
+    return (sceneEditSlot >= 0 && isSceneSlot(sceneEditSlot)) ? sceneEditIdx + 1 : 0;
+}
+
+// Direct CC stores channel-1 and controller in the high bytes of the first two
+// pad words. The low byte of each pad remains --- or 1..128, like MIDI CC A-F.
+bool cPerformEngine::isDirect(uint8_t slot) const
+{
+    return slot < 12 && slotToFx && slotToFx[slot] == performanceDirectFxId;
+}
+
+int16_t cPerformEngine::padValue(uint8_t slot, uint8_t row) const
+{
+    if (slot >= 12 || row >= 4) return 0;
+    const int16_t raw = slotRowToValue[slot * 4 + row];
+    if (!isDirect(slot)) return raw;
+    const unsigned v = uint8_t(raw);
+    return v <= 128 ? v : 0;
+}
+
+void cPerformEngine::sendDirect(uint8_t slot, int16_t value, bool force)
+{
+    if (!isDirect(slot) || value < 1 || value > 128) return;
+    if (!force && directLast[slot] == value) return;
+    const int16_t* words = slotRowToValue + 4*slot;
+    const uint8_t ch = 1 + ((uint16_t(words[0]) >> 8) & 15);
+    const uint8_t cc = (uint16_t(words[1]) >> 8) & 127;
+    AudioNoInterrupts();
+    sendCC(cc, value - 1, ch, false);
+    AudioInterrupts();
+    directLast[slot] = value;
+}
+
+void cPerformEngine::releaseDirect(uint8_t slot)
+{
+    if (slot >= 12 || !directLast[slot]) return;
+    if (isDirect(slot)) sendDirect(slot, padValue(slot, 0));
+    directLast[slot] = 0;
+}
+
+bool cPerformEngine::adjustDirect(uint8_t slot, int delta, bool channel)
+{
+    if (!editState || !isDirect(slot)) return false;
+    for (auto held : slotsState) if (held) return false;
+    auto& word = slotRowToValue[slot * 4 + (channel ? 0 : 1)];
+    const int limit = channel ? 15 : 127;
+    const int before = (uint16_t(word) >> 8) & limit;
+    int after = before + delta;
+    if (after < 0) after = 0;
+    if (after > limit) after = limit;
+    if (before != after)
+    {
+        releaseDirect(slot); // rest on the old channel only
+        word = int16_t((after << 8) | (word & 255));
+        slotToRow[slot] = 0;
+        slotsTempValues[slot] = padValue(slot, 0);
+        if (sourceDataSaveFunct) sourceDataSaveFunct();
+    }
+    return true;
 }

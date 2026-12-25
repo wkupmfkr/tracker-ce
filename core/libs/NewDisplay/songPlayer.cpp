@@ -2,8 +2,11 @@
 #include "display.h"
 #include "displayControls.h"
 #include "songPlayerControl.h"
+#include "songLoop.h"
 #include <algorithm>
 #include <string.h>
+#include <stdio.h>
+#include "songRepeats.h"
 
 #define TOTAL_BLOCKS_WIDTH 486
 #define BLOCKS_MARGIN      5
@@ -35,6 +38,7 @@ cSongPlayer::cSongPlayer(strControlProperties* properties)
     refreshStep = 0;
     listAnimationStep = 0;
     disableBar = 0;
+    groupedView = false;
 
     if (properties == nullptr)
     {
@@ -221,6 +225,79 @@ void cSongPlayer::update3()
     drawProgressLine();
 }
 
+void cSongPlayer::showGroupedList()
+{
+    // View-only grouping: never alter the song, undo history, or playback position.
+    int count = 0, selected = 0;
+    const int length = std::min<int>(list->length, 256);
+    for (int i = 0; i < length; )
+    {
+        const int begin = i++;
+        while (i < length && list->data[i] == list->data[begin]) ++i;
+        if (listPosition >= begin && listPosition < i) selected = count;
+        ++count;
+    }
+    const int shown = std::min<int>(list->linesCount, 12);
+    const int first = SongRepeats::firstRow(list->data, length, listPosition, shown);
+    textListPos = first;
+    const int x = this->posX + this->width - 203;
+    const int y = this->posY + 62;
+    API_SAVE_CONTEXT();
+    API_SCISSOR_XY(x - 4, y);
+    API_SCISSOR_SIZE(200, shown * 27);
+    uint8_t from = 0, to = 0;
+    const bool framed = !disableBar && songloop::listFrame(&from, &to) &&
+                        to >= first && from < first + shown;
+    if (framed)
+    {
+        const int t = y + 27 * (std::max<int>(from, first) - first) + 1;
+        const int b = y + 27 * (std::min<int>(to + 1, first + shown) - first) - 1;
+        API_COLOR(controlData->isListActive ? (*controlData->isEditMode ? colors[5] : colors[9]) : colors[2]);
+        API_LINE_WIDTH(kRedFrameWidth);
+        API_BEGIN(LINE_STRIP);
+        API_VERTEX2F(x - 3, t); API_VERTEX2F(x + 190, t);
+        API_VERTEX2F(x + 190, b); API_VERTEX2F(x - 3, b);
+        API_VERTEX2F(x - 3, t); API_END();
+    }
+    int slot = 0;
+    for (int group = 0; group < count && group < first + shown; ++group)
+    {
+        const int begin = slot++;
+        while (slot < length && list->data[slot] == list->data[begin]) ++slot;
+        if (group < first) continue;
+        const int row = group - first;
+        const int n = slot - begin;
+        const int top = y + row * 27;
+        if (group == selected && !disableBar && !framed)
+        {
+            API_COLOR(controlData->isListActive ? (*controlData->isEditMode ? colors[5] : colors[9]) : colors[1]);
+            API_LINE_WIDTH(kRedFrameWidth);
+            API_BEGIN(LINE_STRIP);
+            API_VERTEX2F(x - 3, top); API_VERTEX2F(x + 190, top);
+            API_VERTEX2F(x + 190, top + 27); API_VERTEX2F(x - 3, top + 27);
+            API_VERTEX2F(x - 3, top); API_END();
+        }
+        char text[48];
+        const int pattern = list->data[begin];
+        char patternText[12];
+        snprintf(patternText, sizeof(patternText), (style & controlStyleHexNumbers) ? "P%X" : "P%d", pattern);
+        if (n > 1 && group == selected)
+            snprintf(text, sizeof(text), "%s x%d (%d/%d)", patternText, n, listPosition - begin + 1, n);
+        else if (n > 1) snprintf(text, sizeof(text), "%s x%d", patternText, n);
+        else if (list->names && list->names[begin])
+            snprintf(text, sizeof(text), "%s %.12s", patternText, list->names[begin]);
+        else snprintf(text, sizeof(text), "%s", patternText);
+        API_COLOR(colors[0]);
+        API_CMD_TEXT(x + 3, top + 13, font->handle, OPT_CENTERY, text);
+        if (list->icon.useSpecialIcons && list->icon.iconPositionInList >= begin && list->icon.iconPositionInList < slot)
+            drawIcon(list->icon.iconPositionInList, row, x + 178, y + 13, 27);
+    }
+    API_RESTORE_CONTEXT();
+    list->start = listPosition;
+    listAnimationStep = 0;
+    autoRefresh = false;
+}
+
 void cSongPlayer::showList()
 {
     if (list == nullptr)
@@ -228,6 +305,19 @@ void cSongPlayer::showList()
         return;
     }
 
+    if (list->data && controlData->isEditMode)
+    {
+        groupedView = true;
+        showGroupedList();
+        return;
+    }
+    if (groupedView)
+    {
+        // Rebuild the expanded list cursor when entering REC, including near the song end.
+        list->start = listPosition;
+        setData(controlData);
+        groupedView = false;
+    }
     int16_t posY = this->posY + 62;
     int16_t width = 210;
     int16_t posX = (this->posX + this->width) - width;
@@ -608,6 +698,14 @@ void cSongPlayer::drawIcon(int pos, int row, int x, int y, int h)
         if ((list->icon.iconPositionInList) == pos)
         {
             uint8_t idx = list->icon.iconNum;
+            // Song Loop: the repeat signs, two glyphs of the 17 px bold font
+            if (idx == songloop::kListIcon || idx == songloop::kArmedListIcon)
+            {
+                API_CMD_TEXT(x + 1, y + row * h, fonts[songloop::kSignFontIndex].handle,
+                             OPT_CENTERX | OPT_CENTERY,
+                             idx == songloop::kListIcon ? songloop::kLoopSign : songloop::kArmedSign);
+                return;
+            }
 
             API_BITMAP_SOURCE(bitmaps[idx].address);
             API_BITMAP_LAYOUT(bitmaps[idx].format, bitmaps[idx].linestride, bitmaps[idx].height);
@@ -663,7 +761,9 @@ void cSongPlayer::drawTrackNames()
                 ? controlData->normalTracksNames + (track * controlData->normalTracksNamesBuffLen)
                 : controlData->midiTracksNames + ((track - controlData->normalTracksCount) *
                                                   controlData->midiTracksNamesBuffLen);
-            int16_t txtLen = strlen(text);
+            const size_t nameCapacity = track < controlData->normalTracksCount
+                ? controlData->normalTracksNamesBuffLen : controlData->midiTracksNamesBuffLen;
+            const size_t txtLen = strnlen(text, nameCapacity);
 
             API_BITMAP_HANDLE(nameFont->handle);
             API_BEGIN(BITMAPS);
@@ -725,17 +825,18 @@ void cSongPlayer::fillBlocks()
     API_LINE_WIDTH(kRedFrameWidth);
     API_BEGIN(RECTS);
 
-    int maxPatternsVisible =
-      std::max(controlData->songLength, (uint8_t)textListPos) - (uint8_t)textListPos;
-    maxPatternsVisible = std::min(maxPatternsVisible, MAX_PATTERNS_VISIBLE);
+    textListPos = SongRepeats::firstRow(controlData->songData, controlData->songLength, listPosition, MAX_PATTERNS_VISIBLE);
+    int maxPatternsVisible = std::min(SongRepeats::count(controlData->songData, controlData->songLength) - int(textListPos), MAX_PATTERNS_VISIBLE);
 
     selectionCalcInit = 0;
 
     for (int pattern = 0; pattern < maxPatternsVisible; pattern++)
     {
-        uint16_t data =
-          controlData->normalPatternsBitmask[controlData->songData[textListPos + pattern] - 1] |
-          controlData->midiPatternsBitmask[controlData->songData[textListPos + pattern] - 1] << 8;
+        const int slot = SongRepeats::slot(controlData->songData, controlData->songLength, textListPos + pattern);
+        const int patternIndex = controlData->songData[slot] - 1;
+        if (patternIndex < 0 || patternIndex >= 255) continue;
+        uint16_t data = controlData->normalPatternsBitmask[patternIndex] |
+                        controlData->midiPatternsBitmask[patternIndex] << 8;
         uint16_t localY = posY + pattern * (BLOCK_HEIGHT + BLOCK_SPACING) + 64;
 
         for (int track = 0; track < allTracksCount; track++)
@@ -799,13 +900,14 @@ void cSongPlayer::drawProgressLine()
         API_LINE_WIDTH(kRedFrameWidth);
         API_BEGIN(LINES);
 
-        int16_t patternPosition = controlData->progress.currentSongPosition - textListPos;
+        int16_t patternPosition = SongRepeats::row(controlData->songData, controlData->songLength,
+                                                   controlData->progress.currentSongPosition) - textListPos;
 
         if ((patternPosition < MAX_PATTERNS_VISIBLE) && (patternPosition >= 0))
         {
             float positionInPattern =
               controlData->progress.positionInPattern *
-                (BLOCK_HEIGHT / (float)controlData->progress.patternLength) +
+                (BLOCK_HEIGHT / (float)std::max<int>(1, controlData->progress.patternLength)) +
               0.5f; // 0.5 for rounding
 
             uint16_t localX, localY, localWidth;
@@ -849,12 +951,14 @@ void cSongPlayer::calculateSelection(uint8_t pattern,
 
     if (controlData->selection.isActive)
     {
-        if ((textListPos + pattern) >= controlData->selection.startSongPosition)
+        const int slot = SongRepeats::slot(controlData->songData, controlData->songLength, textListPos + pattern);
+        const int end = SongRepeats::end(controlData->songData, controlData->songLength, slot);
+        if (end > controlData->selection.startSongPosition)
         {
-            uint8_t calculatedPattern = textListPos + pattern;
+            int calculatedPattern = slot;
             uint8_t isSelected = 1;
 
-            if (!(calculatedPattern >= controlData->selection.startSongPosition))
+            if (!(end > controlData->selection.startSongPosition))
                 isSelected = 0;
             if (!(calculatedPattern < (controlData->selection.startSongPosition +
                                        controlData->selection.patternSelectionLength)))

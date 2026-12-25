@@ -11,11 +11,16 @@
 #include "mtSequencer.h"
 #include "sampleEditor/sampleEditor.h"
 #include "ptfx_manager.h"
+#include "mtEffectWavetableCycle.h"
 #include "VoiceStreamManager.h"
 #include "util_math.h"
 #include "util_string.h"
 
 #include <cr_section_macros.h>
+#include <cmath>
+#include <algorithm>
+
+static_assert(kBuiltInEffectsCount == editorEffectModular, "PNEM CE: the built-in effects come before Modular");
 
 __NOINIT(EXTERNAL_RAM) strTrackerSpectrum cSampleEditor::spectrumData[2];
 __NOINIT(EXTERNAL_RAM) strEffectDisplayParams cSampleEditor::effectDisplayParamsToAdjust[editorEffectMax];
@@ -24,6 +29,7 @@ __NOINIT(EXTERNAL_RAM) strInstrument cSampleEditor::sampleEditInstrument;
 cSampleEditor sampleEditor;
 
 static cSampleEditor* SE = &sampleEditor;
+static bool tempoGridEnabled = false;
 
 static const uint16_t mainScreenFramePlaces[4][4] = {
     { (800 / 8) * 0 + 1, 424, 800 / 8 - 3, 55 },
@@ -249,6 +255,12 @@ void cSampleEditor::start(uint32_t options)
                   savedModularParams[i];
             }
         }
+        else
+        {
+            selectedEffectListIdx = 0;
+            currentEffectIdx = 0;
+            currentEffect = sampleEditorEffect[0];
+        }
     }
     else
     {
@@ -261,6 +273,7 @@ void cSampleEditor::start(uint32_t options)
     screenType = mainScreen;
     previewState = previewStatePreview;
     confirmedDataIsChanged = 0;
+    pendingCycle = undoCycle = false;
     confirmedSampleIsStereo = newFileManager.isInstrumentStereo(mtProject.values.lastUsedInstrument);
     undoSampleIsStereo = confirmedSampleIsStereo;
 
@@ -317,6 +330,18 @@ void cSampleEditor::start(uint32_t options)
 
 void cSampleEditor::update()
 {
+    const bool wt = currentEffectIdx == editorEffectWavetableCycle;
+    auto failWT = [this](const char* reason)
+    {
+        processingInProgress = applyingInProgress = false;
+        applyingProgress = processingProgress = 0;
+        isProcessedData = false;
+        previewState = previewStatePreview;
+        hideProgressPopup();
+        restoreFunctions();
+        refreshUndoState();
+        mtPopups.show(1, reason);
+    };
     if (needRefreshSpectrum)
     {
         needRefreshSpectrum = 0;
@@ -340,6 +365,12 @@ void cSampleEditor::update()
         {
             reloadSpectrumData();
             isLoadedData = currentEffect->isDataLoaded();
+            if (wt && (processingInProgress || applyingInProgress) &&
+                !currentEffect->getProcessingSelectionState())
+            {
+                failWT("WT: cannot start. Check range");
+                return;
+            }
         }
     }
     else if (!currentEffect->isDataProcessed() && currentEffect->getProcessingSelectionState())
@@ -347,7 +378,14 @@ void cSampleEditor::update()
         currentEffect->update();
         if (!currentEffect->getProcessingSelectionState())
         {
-            if (currentEffect->isDataLoaded() || applyingProgress)
+            if (wt && sampleEditorWavetableCycle.error)
+            {
+                failWT(sampleEditorWavetableCycle.error);
+                return;
+            }
+            const bool committed = wt ? applyingInProgress : (applyingProgress != 0);
+            if (wt && committed) confirmedDataIsChanged = 1;
+            if (currentEffect->isDataLoaded() || committed)
             {
                 reloadSpectrumData();
                 needRefreshSpectrum = 1;
@@ -365,7 +403,7 @@ void cSampleEditor::update()
                 setPlayFunction();
             }
 
-            if (applyingProgress)
+            if (committed)
             {
                 updateStereoStateOnApply();
                 if (currentEffectIdx == editorEffectModular)
@@ -696,6 +734,9 @@ bool cSampleEditor::canApplyCurrentEffect() const
         return true;
     }
 
+    if (mtProject.values.lastUsedInstrument >= kSampleInstrumentsCount)
+        return false;
+
     bool hasSampleData = (editorInstrument != nullptr &&
                           editorInstrument->isActive &&
                           editorInstrument->sample.length > 0) ||
@@ -758,6 +799,11 @@ void cSampleEditor::noteOnHandle(uint8_t channel,
                                  [[maybe_unused]] uint8_t velocity,
                                  int16_t source)
 {
+    if (mtProject.values.lastUsedInstrument >= kSampleInstrumentsCount ||
+        !editorInstrument->isActive || !editorInstrument->sample.length ||
+        !sampleEditorSampleMemory.address[mtEffect::Channel::kLeft])
+        return;
+
     if (mtPadBoard.getEmptyVoice() == 0)
     {
         SE->needRefreshPlayhead = 1;
@@ -775,7 +821,8 @@ void cSampleEditor::noteOnHandle(uint8_t channel,
 
     for (int channel = 0; channel < strSampleMemory::Channel::kCount; channel++)
     {
-        addresses.push_back(sampleEditorSampleMemory.address[channel] + addressShift);
+        auto* data = sampleEditorSampleMemory.address[channel];
+        addresses.push_back(data ? data + addressShift : nullptr);
     }
 
     uint8_t vol = mtProject.instrument[mtProject.values.lastUsedInstrument].volume;
@@ -785,7 +832,7 @@ void cSampleEditor::noteOnHandle(uint8_t channel,
     }
 
     mtPadBoard.startNoteWithoutInstrument(
-      note + SE->editorInstrument->tuneResample,
+      clamp<int>(int(note) + SE->editorInstrument->tuneResample + 24, MIN_NOTE, MAX_NOTE - 1),
       addresses,
       length - addressShift,
       vol,
@@ -818,6 +865,12 @@ bool cSampleEditor::isCurrentSampleStereo()
 
 void cSampleEditor::updateStereoStateOnApply()
 {
+    // Shared by cached and incremental Apply. Preview never changes the instrument.
+    undoCycle = pendingCycle;
+    if (currentEffectIdx == editorEffectWavetableCycle)
+        pendingCycle = sampleEditorWavetableCycle.autoPitch;
+    if (currentEffect->getLengthToPolyphonicPlay() != 512) pendingCycle = false;
+    if (pendingCycle) mtPopups.show(0, "Auto Pitch C3 - 512 samples");
     undoSampleIsStereo = confirmedSampleIsStereo;
 
     if (currentEffectIdx == editorEffectModular &&
@@ -1045,6 +1098,28 @@ void cSampleEditor::reloadFrameData(enScreenType s)
 }
 void cSampleEditor::reloadPointsData()
 {
+    int grid = 0;
+    if (tempoGridEnabled && editorInstrument && editorInstrument->sample.length > 0 && zoom.zoomWidth > 0)
+    {
+        const double duration = samplePosToTime(editorInstrument->sample.length);
+        const double tempo = mtProject.values.globalTempo;
+        const double visible = duration * zoom.zoomWidth / MAX_16BIT;
+        if (visible > 0 && tempo > 0)
+        {
+            // Start at sixteenth notes; thin to beats/bars when zoomed out.
+            double seconds = 15.0 / tempo;
+            while (seconds * 600.0 / visible < 12.0) seconds *= 2;
+            const double start = duration * zoom.zoomStart / MAX_16BIT;
+            const double phase = start / seconds;
+            const double next = ceil(phase - 1e-9) * seconds;
+            const double spacing = seconds * 600.0 / visible;
+            const double first = (next - start) * 600.0 / visible;
+            if (first < 600.0)
+                grid = (int(std::min(spacing, 601.0) * 16) << 16) |
+                       int(std::max(first, 0.0) * 16);
+        }
+    }
+    display.setControlValue(spectrumPoints, grid);
     if (selectedPlace[cSampleEditor::mainScreen] == cSampleEditor::startPointButton)
     {
         spectrumPointsData.selected = selectStart;
@@ -1138,6 +1213,12 @@ void cSampleEditor::prepareDisplayDataParamsScreen()
 }
 void cSampleEditor::reloadParameterValueText(uint8_t idx)
 {
+    if (currentEffectIdx == editorEffectWavetableCycle && sampleEditorWavetableCycle.single &&
+        (idx == 0 || idx == 2))
+    {
+        strcpy(parameterValueLabelPtr[idx], idx == 0 ? "1" : "-");
+        return;
+    }
     const auto& params = getCurrentEffectDisplayParams();
     if (idx >= params.paramsNumber)
     {
@@ -1220,6 +1301,12 @@ void cSampleEditor::reloadParameterValueText(uint8_t idx)
 
 void cSampleEditor::reloadParameterBarValue(uint8_t n)
 {
+    if (currentEffectIdx == editorEffectWavetableCycle && sampleEditorWavetableCycle.single &&
+        (n == 0 || n == 2))
+    {
+        paramsBarValue[n] = 0;
+        return;
+    }
     const auto& params = getCurrentEffectDisplayParams();
     if (n >= params.paramsNumber)
         return;
@@ -1520,6 +1607,12 @@ void cSampleEditor::modSelectedEffect(int16_t val)
                     effectDisplayParamsToAdjust[editorEffectModular].parameter[i] = savedParams[i];
                 }
             }
+            else
+            {
+                selectedEffectListIdx = 0;
+                currentEffectIdx = 0;
+                currentEffect = sampleEditorEffect[0];
+            }
             reloadCurrentEffect();
 
             currentEffect->clearProcessedData();
@@ -1605,6 +1698,8 @@ void cSampleEditor::setDefaultZoom()
 // ParameterScreen
 void cSampleEditor::modParameter(int16_t value, uint8_t idx)
 {
+    if (currentEffectIdx == editorEffectWavetableCycle && sampleEditorWavetableCycle.single &&
+        (idx == 0 || idx == 2 || (idx == 1 && sampleEditorWavetableCycle.autoPitch))) return;
     const auto& params = getCurrentEffectDisplayParams();
     float localParam = effectDisplayParamsToAdjust[currentEffectIdx].parameter[idx];
     float localVal = (value * params.changeStep[idx]);
@@ -1619,6 +1714,37 @@ void cSampleEditor::modParameter(int16_t value, uint8_t idx)
     setPreviewFunction();
     currentEffect->clearProcessedData();
     refreshParameter(idx);
+    pnemFitWtCycle();
+    if (currentEffectIdx == editorEffectWavetableCycle && idx == 3)
+    {
+        refreshParameter(0);
+        refreshParameter(1);
+        refreshParameter(2);
+        if (sampleEditorWavetableCycle.autoPitch) mtPopups.show(0, "Auto Pitch C3 - 512 samples");
+    }
+}
+
+// PNEM CE: Window Num x Window Len must fit in the edit buffer's half; a longer Window Len lowers
+// Window Num on screen too
+void cSampleEditor::pnemFitWtCycle()
+{
+    if (currentEffectIdx != editorEffectWavetableCycle)
+    {
+        return;
+    }
+    float* params = effectDisplayParamsToAdjust[currentEffectIdx].parameter;
+    if (sampleEditorWavetableCycle.autoPitch)
+    {
+        params[1] = 4;
+        currentEffect->setParameter(params[1], 1);
+    }
+    const float fit = (float)mtEffectWavetableCycle::maxWindows((int)(params[1] + 0.5f));
+    if (params[0] > fit)
+    {
+        params[0] = fit;
+        currentEffect->setParameter(params[0], 0);
+        refreshParameter(0);
+    }
 }
 
 static const char* getModularTextParamDefault(const PtfxHeader& header, uint8_t idx)
@@ -1649,6 +1775,8 @@ static const char* getModularTextParamDefault(const PtfxHeader& header, uint8_t 
 
 void cSampleEditor::setDefaultParameter(uint8_t idx)
 {
+    if (currentEffectIdx == editorEffectWavetableCycle && sampleEditorWavetableCycle.single &&
+        (idx == 0 || idx == 2 || (idx == 1 && sampleEditorWavetableCycle.autoPitch))) return;
     if (currentEffectIdx == editorEffectModular)
     {
         const PtfxHeader& header = PtfxManager::getActiveHeader();
@@ -1716,6 +1844,14 @@ void cSampleEditor::setDefaultParameter(uint8_t idx)
     setPreviewFunction();
     currentEffect->clearProcessedData();
     refreshParameter(idx);
+    pnemFitWtCycle();
+    if (currentEffectIdx == editorEffectWavetableCycle && idx == 3)
+    {
+        refreshParameter(0);
+        refreshParameter(1);
+        refreshParameter(2);
+        if (sampleEditorWavetableCycle.autoPitch) mtPopups.show(0, "Auto Pitch C3 - 512 samples");
+    }
 }
 
 int cSampleEditor::getSelectedParameterIdx()
@@ -1798,6 +1934,28 @@ void cSampleEditor::setStopFunction()
     showStopLabel();
 }
 
+// A successful import request queues the workspace write. Set the metadata now:
+// SampleMemorySave writes the PTI header first and reload reads it back from SD.
+static void prepareCycleHeader()
+{
+    const unsigned index = mtProject.values.lastUsedInstrument;
+    if (!SE->pendingCycle || index >= kSampleInstrumentsCount ||
+        SE->currentEffect->getLengthToPolyphonicPlay() != 512) return;
+    auto& inst = mtProject.instrument[index];
+    inst.sample.type = mtSampleTypeWaveFile;
+    inst.sample.wavetable_window_size = 512;
+    inst.sample.wavetableWindowNumber = 1;
+    inst.wavetableCurrentWindow = 0;
+    inst.useC3SampleRoot();
+    inst.setCycleTuned(true);
+    inst.tune = inst.fineTune = inst.tuneResample = 0;
+    inst.playMode = playModeLoopForward;
+    inst.startPoint = 0;
+    inst.loopPoint1 = 1;
+    inst.loopPoint2 = MAX_16BIT - 1;
+    inst.endPoint = MAX_16BIT;
+}
+
 // global popups
 void cSampleEditor::cancelGlobalPopups()
 {
@@ -1816,6 +1974,7 @@ void cSampleEditor::cancelGlobalPopups()
                   SE->currentEffect->getLengthToPolyphonicPlay(),
                   mtProject.values.lastUsedInstrument))
             {
+                prepareCycleHeader();
                 SE->ip->blockAllInputs();
             }
         }
@@ -1825,6 +1984,8 @@ void cSampleEditor::cancelGlobalPopups()
         }
     }
 }
+
+bool cSampleEditor::isTempoGridEnabled() const { return tempoGridEnabled; }
 
 float cSampleEditor::samplePosToTime(uint32_t pos)
 {
@@ -1854,6 +2015,7 @@ static void functSwitchModule(uint8_t button)
                   SE->currentEffect->getLengthToPolyphonicPlay(),
                   mtProject.values.lastUsedInstrument))
             {
+                prepareCycleHeader();
                 SE->ip->blockAllInputs();
             }
             //			SE->showPopupSaveChangesWindow();
@@ -1883,11 +2045,11 @@ static void functMiniMiddle(uint8_t state)
 
     if (state == buttonPress)
     {
-        SE->noteOnHandle(Sequencer::GRID_OUTSIDE_PATTERN, kC5Note, 100, pad);
+        SE->noteOnHandle(Sequencer::GRID_OUTSIDE_PATTERN, kC5Note - 24, 100, pad);
     }
     else if (state == buttonRelease)
     {
-        SE->noteOffHandle(Sequencer::GRID_OUTSIDE_PATTERN, kC5Note, 0, pad);
+        SE->noteOffHandle(Sequencer::GRID_OUTSIDE_PATTERN, kC5Note - 24, 0, pad);
     }
 }
 
@@ -2038,6 +2200,12 @@ static void functSelectEndPoint()
 
 static void functSelectZoom()
 {
+    if (SE->buttons->isButtonPressed(interfaceButtonShift))
+    {
+        tempoGridEnabled = !tempoGridEnabled;
+        display.setControlText(SE->label[2], tempoGridEnabled ? "Zoom/Grid" : "Zoom");
+        display.refreshControl(SE->label[2]);
+    }
     SE->selectedPlace[cSampleEditor::mainScreen] = cSampleEditor::zoomButton;
 
     SE->refreshSpectrumPoints();
@@ -2249,6 +2417,7 @@ static void functUndo()
     }
 
     SE->currentEffect->undo();
+    SE->pendingCycle = SE->undoCycle;
     SE->confirmedSampleIsStereo = SE->undoSampleIsStereo;
     SE->refreshUndoState();
 
@@ -3243,19 +3412,24 @@ void cSampleEditor::resetModularEffectParams()
 
 static void functPreview()
 {
+    const bool wt = SE->currentEffectIdx == editorEffectWavetableCycle;
+    if (wt) sampleEditorWavetableCycle.error = nullptr;
     if (!SE->canApplyCurrentEffect())
     {
+        if (wt) mtPopups.show(1, "WT: load a sample first");
         return;
     }
 
     uint32_t processedLength = SE->currentEffect->getExpectedProcessedSampleLength();
     if (processedLength == 0)
     {
+        if (wt) mtPopups.show(1, "WT: empty selection");
         return;
     }
 
     if (processedLength > EDIT_BUFF_SIZE / 2)
     {
+        if (wt) { mtPopups.show(1, "WT: output too long. Reduce size"); return; }
         SE->showPopupTooLongProcessedSampleWindow();
         SE->setTooLongProcessedSampleFunctions();
         return;
@@ -3272,6 +3446,7 @@ static void functPreview()
 
     if (mtProject.used_memory + memoryBankChange > mtProject.max_memory)
     {
+        if (wt) { mtPopups.show(1, "WT: not enough sample memory"); return; }
         SE->showPopupTooLongProcessedSampleWindow();
         SE->setTooLongProcessedSampleFunctions();
         return;
@@ -3309,6 +3484,7 @@ static void functPreview()
         SE->processingInProgress = 0;
         SE->hideProgressPopup();
         SE->restoreFunctions();
+        if (wt) mtPopups.show(1, "WT: cannot start. Check sample");
     }
 }
 
@@ -3361,19 +3537,30 @@ static void functBack()
 
 static void functSave()
 {
+    const bool wt = SE->currentEffectIdx == editorEffectWavetableCycle;
+    if (wt) sampleEditorWavetableCycle.error = nullptr;
     if (!SE->canApplyCurrentEffect())
     {
+        if (wt) mtPopups.show(1, "WT: load a sample first");
         return;
     }
 
     uint32_t processedLength = SE->currentEffect->getExpectedProcessedSampleLength();
     if (processedLength == 0)
     {
+        if (wt) mtPopups.show(1, "WT: empty selection");
+        return;
+    }
+
+    if (wt && sampleEditorWavetableCycle.autoPitch && processedLength != 512)
+    {
+        mtPopups.show(1, "Auto C3 needs whole sample");
         return;
     }
 
     if (processedLength > EDIT_BUFF_SIZE / 2)
     {
+        if (wt) { mtPopups.show(1, "WT: output too long. Reduce size"); return; }
         SE->showPopupTooLongProcessedSampleWindow();
         SE->setTooLongProcessedSampleFunctions();
         return;
@@ -3390,6 +3577,7 @@ static void functSave()
 
     if (mtProject.used_memory + memoryBankChange > mtProject.max_memory)
     {
+        if (wt) { mtPopups.show(1, "WT: not enough sample memory"); return; }
         SE->showPopupTooLongProcessedSampleWindow();
         SE->setTooLongProcessedSampleFunctions();
         return;
@@ -3431,10 +3619,12 @@ static void functSave()
         SE->applyingProgress = 0;
         SE->hideProgressPopup();
         SE->restoreFunctions();
+        if (wt) mtPopups.show(1, "WT: cannot start. Check sample");
         return;
     }
 
-    SE->confirmedDataIsChanged = 1;
+    if (SE->currentEffectIdx != editorEffectWavetableCycle || !SE->applyingSteps)
+        SE->confirmedDataIsChanged = 1;
 
     if (!SE->applyingSteps)
     {
@@ -3688,6 +3878,10 @@ uint8_t cSampleEditor::getParameterListCount(uint8_t paramIdx) const
     {
         return s_modularListCounts[paramIdx];
     }
+    if (currentEffectIdx == editorEffectWavetableCycle && paramIdx < wavetableCycleParams::kParams) // PNEM CE
+    {
+        return wavetableCycleParams::listCount[paramIdx];
+    }
     return 0;
 }
 
@@ -3696,6 +3890,10 @@ char** cSampleEditor::getParameterListItems(uint8_t paramIdx) const
     if (currentEffectIdx == editorEffectModular && paramIdx < kMaxParametersInEffect)
     {
         return &s_modularListItems[paramIdx][0];
+    }
+    if (currentEffectIdx == editorEffectWavetableCycle && paramIdx < wavetableCycleParams::kParams) // PNEM CE
+    {
+        return (char**)wavetableCycleParams::listItems[paramIdx];
     }
     return nullptr;
 }

@@ -453,6 +453,14 @@ void playerEngine::fxPositionStartPoint(uint8_t fx_val, uint8_t fx_n)
 
     setFxStartPoint(fx_n);
 }
+// Fractional position only for opt-in Linear instruments. Keep CE's Step mapping.
+static float mapWtFx42(const strInstrument& inst, int n, int low, int high)
+{
+    if (!inst.linearWT())
+        return mapClamped<int>(n, low, high, 0, inst.sample.wavetableWindowNumber);
+    return high <= low ? 0.f : inst.wtClamp((n-low) * inst.wtLast() / float(high-low));
+}
+
 void playerEngine::fxPositionWavetable(uint8_t fx_val, uint8_t fx_n)
 {
     uint8_t otherFx_n = !fx_n;
@@ -462,24 +470,14 @@ void playerEngine::fxPositionWavetable(uint8_t fx_val, uint8_t fx_n)
 
     if (fx_n == MOST_SIGNIFICANT_FX)
     {
-        currentSeqModValues.wavetablePosition =
-          mapClamped<int>(fx_val,
-                          minFxPosition,
-                          maxFxPosition,
-                          0,
-                          mtProject.instrument[currentInstrument_idx].sample.wavetableWindowNumber);
+        currentSeqModValues.wavetablePosition = mapWtFx42(mtProject.instrument[currentInstrument_idx], fx_val, minFxPosition, maxFxPosition);
     }
     else if (fx_n == LEAST_SIGNIFICANT_FX)
     {
         if (!trackControlParameter[(int)controlType::sequencerMode + otherFx_n]
                                   [(int)parameterList::wavetablePosition])
         {
-            currentSeqModValues.wavetablePosition = mapClamped<int>(
-              fx_val,
-              minFxPosition,
-              maxFxPosition,
-              0,
-              mtProject.instrument[currentInstrument_idx].sample.wavetableWindowNumber);
+            currentSeqModValues.wavetablePosition = mapWtFx42(mtProject.instrument[currentInstrument_idx], fx_val, minFxPosition, maxFxPosition);
         }
     }
 
@@ -1600,12 +1598,7 @@ void playerEngine::endFxPositionWavetable(uint8_t fx_n)
             uint8_t maxFxPosition = sequencer.getFxMax(Sequencer::strFxConsts::FX_TYPE_POSITION);
             uint8_t minFxPosition = sequencer.getFxMin(Sequencer::strFxConsts::FX_TYPE_POSITION);
 
-            currentSeqModValues.wavetablePosition = mapClamped<int>(
-              lastSeqVal[otherFx_n],
-              minFxPosition,
-              maxFxPosition,
-              0,
-              mtProject.instrument[currentInstrument_idx].sample.wavetableWindowNumber);
+            currentSeqModValues.wavetablePosition = mapWtFx42(mtProject.instrument[currentInstrument_idx], lastSeqVal[otherFx_n], minFxPosition, maxFxPosition);
         }
     }
 
@@ -2572,20 +2565,28 @@ void playerEngine::clearFxPositionWavetable()
     }
     else
     {
-        uint32_t localWtPos = mtProject.instrument[currentInstrument_idx].wavetableCurrentWindow;
-        int32_t localWtMod =
-          currentEnvelopeModification[envWtPos] *
-          mtProject.instrument[currentInstrument_idx].sample.wavetableWindowNumber;
-
-        if (localWtPos + localWtMod >
-            mtProject.instrument[currentInstrument_idx].sample.wavetableWindowNumber - 1)
-            localWtPos =
-              mtProject.instrument[currentInstrument_idx].sample.wavetableWindowNumber - 1;
-        else if (localWtPos + localWtMod < 0)
-            localWtPos = 0;
+        const auto& wt = mtProject.instrument[currentInstrument_idx];
+        float localWtPos;
+        if (wt.linearWT())
+            localWtPos = wt.wtClamp(wt.wtBase()+currentEnvelopeModification[envWtPos]*wt.wtLast());
         else
-            localWtPos += localWtMod;
+        {
+            uint32_t legacy = mtProject.instrument[currentInstrument_idx].wavetableCurrentWindow;
+            int32_t localWtMod =
+              currentEnvelopeModification[envWtPos] *
+              mtProject.instrument[currentInstrument_idx].sample.wavetableWindowNumber;
 
+            if (legacy + localWtMod >
+                mtProject.instrument[currentInstrument_idx].sample.wavetableWindowNumber - 1)
+                legacy =
+                  mtProject.instrument[currentInstrument_idx].sample.wavetableWindowNumber - 1;
+            else if (legacy + localWtMod < 0)
+                legacy = 0;
+            else
+                legacy += localWtMod;
+
+            localWtPos = float(legacy);
+        }
         for (int channel = 0; channel < (int)playMemPtr.size(); channel++)
         {
             playMemPtr[channel]->clearWavetableWindowForceFlag();

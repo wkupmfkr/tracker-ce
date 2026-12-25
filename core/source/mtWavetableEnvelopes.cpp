@@ -44,8 +44,16 @@ AUDIO_CORE_FLASH uint8_t packWarpXY(int8_t warpX, int8_t warpY)
     return ((nx & 0x0F) << 4) | (ny & 0x0F);
 }
 
+// One bit per actual SD contour. Unreadable files keep the built-in fallback.
+static uint8_t userWtLoaded[16] = {};
+bool loadedWtContour(uint8_t shape)
+{
+    return shape >= 128 && (userWtLoaded[(shape - 128) >> 3] & (1u << (shape & 7)));
+}
+
 void initWavetableEnvelopes()
 {
+    memset(userWtLoaded, 0, sizeof(userWtLoaded));
     for (int shape = 0; shape < kWtEnvCount; ++shape)
     {
         int bank = shape / 16;
@@ -310,6 +318,7 @@ void loadUserWavetablesFromSD(FileSystem* fs)
                         else if (unipolar < 0) unipolar = 0;
                         g_wtEnvelopeBank[kWtEnvFactoryCount + i][pt] = (int16_t)unipolar;
                     }
+                    userWtLoaded[i >> 3] |= uint8_t(1u << (i & 7));
                 }
             }
         }

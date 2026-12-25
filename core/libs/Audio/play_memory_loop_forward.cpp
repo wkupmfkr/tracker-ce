@@ -86,7 +86,23 @@ AUDIO_CORE_FLASH void AudioPlayMemory::playLoopForward(uint8_t instrIdx, int8_t 
         return;
     }
 
-    if (pointsInSamples.loop2 >= pointsInSamples.end)
+    // The stock full loop uses 1..65534. For single cycles use a half-open range
+    // and wrap the interpolation neighbour, preserving even the last frame.
+    if (cycleAuto && startPoint == 0 && endPoint == MAX_16BIT &&
+        loopPoint1 <= 1 && loopPoint2 >= MAX_16BIT - 1)
+    {
+        pointsInSamples.start = pointsInSamples.loop1 = 0;
+        pointsInSamples.end = pointsInSamples.loop2 = currentSampleLength;
+    }
+    if (cycleAuto && (pointsInSamples.loop1 < pointsInSamples.start ||
+        pointsInSamples.loop2 > pointsInSamples.end ||
+        pointsInSamples.loop2 <= pointsInSamples.loop1 + 1))
+    {
+        AudioInterrupts();
+        return;
+    }
+
+    if (!cycleAuto && pointsInSamples.loop2 >= pointsInSamples.end)
     {
         assert(pointsInSamples.end != 0);
         pointsInSamples.loop2 = pointsInSamples.end - 1;
@@ -101,6 +117,11 @@ AUDIO_CORE_FLASH void AudioPlayMemory::playLoopForward(uint8_t instrIdx, int8_t 
     length = currentSampleLength - pointsInSamples.start;
     iPitchCounter = reverseDirectionFlag ? constrainsInSamples.endPoint - 1 : 0;
 
+    if (cycleAuto)
+    {
+        loopBackwardFlag = (currentPlayMode == playModeLoopBackward) != (reverseDirectionFlag != 0);
+        iPitchCounter = loopBackwardFlag ? constrainsInSamples.loopPoint2 - 1 : constrainsInSamples.loopPoint1;
+    }
     if (currentIsStreamed && channel == 0 && voiceIndex >= 0)
     {
         voiceStreamManager.notifyNoteOn((uint8_t)voiceIndex,
@@ -162,6 +183,14 @@ AUDIO_CORE_RAM audio_block_t* AudioPlayMemory::updateLoopForwardNormal()
         else
             interpolationCondition = 1;
 
+        // PNEM: Loop crossfade: the zone below the loop end, mixed with the frames below the loop
+        // start (down to the sample's first frame)
+        const LoopCrossfadeZone xfade =
+          LoopCrossfadeZone::up(loopCrossfadeFrames(),
+                                loopEndPoint,
+                                (int32_t)constrainsInSamples.loopPoint1,
+                                (int32_t)(pointsInSamples.start + constrainsInSamples.loopPoint1));
+
         // Fast path (not streamed, no glide): the playhead state lives in locals for the whole block and the
         // members are written back once, so the int16 stores through out cannot alias it. Same arithmetic as below.
         if (!currentIsStreamed && !constrainsInSamples.pitchSmoothing)
@@ -178,8 +207,16 @@ AUDIO_CORE_RAM audio_block_t* AudioPlayMemory::updateLoopForwardNormal()
                 if ((int32_t)length > iPitchCounter)
                 {
                     pm_read::readForward(in, iPitchCounter, interpolationCondition, currentSampelValue, interpolationDif);
-                    *out++ = currentSampelValue +
+                    int16_t sampleOut = currentSampelValue +
                              (int32_t)(((currentFractionPitchCounter >> 2) * interpolationDif) >> 14);
+                    if (xfade.covers(iPitchCounter))
+                    {
+                        sampleOut = xfade.mix(
+                          sampleOut,
+                          readInterpolatedAtRel(in, iPitchCounter + xfade.across, 1, currentFractionPitchCounter),
+                          xfade.depth(iPitchCounter));
+                    }
+                    *out++ = sampleOut;
                     iPitchCounter += castPitchControl;
                     currentFractionPitchCounter += currentFractionPitchControl;
                     if (currentFractionPitchCounter >= MAX_16BIT)
@@ -245,8 +282,16 @@ AUDIO_CORE_RAM audio_block_t* AudioPlayMemory::updateLoopForwardNormal()
                     else
                         interpolationDif = (readSampleAtRel(in, iPitchCounter + 1) - currentSampelValue);
 
-                    *out++ = currentSampelValue +
+                    int16_t sampleOut = currentSampelValue +
                              (int32_t)(((currentFractionPitchCounter >> 2) * interpolationDif) >> 14);
+                    if (xfade.covers(iPitchCounter))
+                    {
+                        sampleOut = xfade.mix(
+                          sampleOut,
+                          readInterpolatedAtRel(in, iPitchCounter + xfade.across, 1, currentFractionPitchCounter),
+                          xfade.depth(iPitchCounter));
+                    }
+                    *out++ = sampleOut;
                     iPitchCounter += castPitchControl;
                     currentFractionPitchCounter += currentFractionPitchControl;
                     if (currentFractionPitchCounter >= MAX_16BIT)
@@ -318,6 +363,15 @@ AUDIO_CORE_RAM audio_block_t* AudioPlayMemory::updateLoopForwardReverse()
         int32_t currentFractionPitchCounter = fPitchCounter * MAX_16BIT;
         int32_t currentFractionPitchControl = pitchFraction * MAX_16BIT;
 
+        // PNEM: Loop crossfade: the zone above the loop start, mixed with the frames above the
+        // loop end (up to the sample's last frame)
+        const LoopCrossfadeZone xfade = LoopCrossfadeZone::down(
+          loopCrossfadeFrames(),
+          loopStartPoint,
+          (int32_t)constrainsInSamples.loopPoint2,
+          (int32_t)currentSampleLength - 1 -
+            (int32_t)(pointsInSamples.start + constrainsInSamples.loopPoint2));
+
         // Fast path (not streamed, no glide): the playhead state lives in locals for the whole block and the
         // members are written back once, so the int16 stores through out cannot alias it. Same arithmetic as below.
         if (!currentIsStreamed && !constrainsInSamples.pitchSmoothing)
@@ -337,9 +391,16 @@ AUDIO_CORE_RAM audio_block_t* AudioPlayMemory::updateLoopForwardReverse()
                         interpolationDif = 0;
                     else
                         interpolationDif = (readRaw(in, iPitchCounter - 1) - currentSampelValue);
-                    *out++ =
-                      (int32_t)currentSampelValue +
+                    int16_t sampleOut = (int32_t)currentSampelValue +
                       (int32_t)((((-currentFractionPitchCounter) >> 2) * interpolationDif) >> 14);
+                    if (xfade.covers(iPitchCounter))
+                    {
+                        sampleOut = xfade.mix(
+                          sampleOut,
+                          readInterpolatedAtRel(in, iPitchCounter + xfade.across, -1, -currentFractionPitchCounter),
+                          xfade.depth(iPitchCounter));
+                    }
+                    *out++ = sampleOut;
                     iPitchCounter += castPitchControl;
                     currentFractionPitchCounter += currentFractionPitchControl;
                     if (currentFractionPitchCounter <= -MAX_16BIT)
@@ -405,9 +466,16 @@ AUDIO_CORE_RAM audio_block_t* AudioPlayMemory::updateLoopForwardReverse()
                     else
                         interpolationDif = (readSampleAtRel(in, iPitchCounter - 1) - currentSampelValue);
 
-                    *out++ =
-                      (int32_t)currentSampelValue +
+                    int16_t sampleOut = (int32_t)currentSampelValue +
                       (int32_t)((((-currentFractionPitchCounter) >> 2) * interpolationDif) >> 14);
+                    if (xfade.covers(iPitchCounter))
+                    {
+                        sampleOut = xfade.mix(
+                          sampleOut,
+                          readInterpolatedAtRel(in, iPitchCounter + xfade.across, -1, -currentFractionPitchCounter),
+                          xfade.depth(iPitchCounter));
+                    }
+                    *out++ = sampleOut;
                     iPitchCounter += castPitchControl;
                     currentFractionPitchCounter += currentFractionPitchControl;
 
@@ -445,4 +513,60 @@ AUDIO_CORE_RAM audio_block_t* AudioPlayMemory::updateLoopForwardReverse()
     }
 
     return nullptr;
+}
+
+// Trkr40. The oscillator is the selected RAM loop. Keep the usual note, modulation,
+// correction and glide in pitchControl, applying the period only at the reader.
+// No state accumulates pitch corrections between blocks. No reads outside [lo,hi).
+AUDIO_CORE_RAM audio_block_t* AudioPlayMemory::updateCycleLoop()
+{
+    if (!playing || !next || currentIsStreamed) return nullptr;
+    const int32_t lo = constrainsInSamples.loopPoint1;
+    const int32_t hi = constrainsInSamples.loopPoint2;
+    if (lo < 0 || hi <= lo + 1 || uint32_t(hi) > length) return nullptr;
+    auto* block = allocate();
+    if (!block) return nullptr;
+    const auto* data = (const int16_t*)next;
+    const bool bounce = currentPlayMode == playModePingpong;
+    const int32_t span = hi - lo;
+    const float period = bounce ? 2.f * (span - 1) : float(span);
+    const float scale = period * (261.6255653f / 44100.f);
+    int32_t pos = iPitchCounter;
+    float frac = fPitchCounter;
+    bool back = loopBackwardFlag;
+    if (pos < lo || pos >= hi) { pos = lo; frac = 0; }
+    for (unsigned i = 0; i < AUDIO_BLOCK_SAMPLES; ++i)
+    {
+        if (constrainsInSamples.pitchSmoothing &&
+            pitchSmoothingControlCounter <= constrainsInSamples.pitchSmoothing)
+        {
+            pitchControl = std::min(notes[MAX_NOTE - 1],
+                           std::max(notes[MIN_NOTE], pitchControl + pitchSmoothingControl));
+            ++pitchSmoothingControlCounter;
+        }
+        const int32_t other = pos + 1 < hi ? pos + 1 : (bounce ? hi - 2 : lo);
+        block->data[i] = int16_t(data[pos] + frac * (int(data[other]) - data[pos]));
+        const float step = std::min(scale * pitchControl, 0.49999f * period);
+        frac += back ? -step : step;
+        int32_t whole = int32_t(frac);
+        if (float(whole) > frac) --whole;
+        frac -= whole;
+        pos += whole;
+        if (bounce)
+        {
+            if (pos < lo || pos >= hi - 1)
+            {
+                const bool low = pos < lo;
+                pos = 2 * (low ? lo : hi - 1) - pos;
+                if (frac > 0) { --pos; frac = 1.f - frac; }
+                back = !low;
+            }
+        }
+        else if (pos < lo) pos += span;
+        else if (pos >= hi) pos -= span;
+    }
+    loopBackwardFlag = back;
+    iPitchCounter = pos;
+    fPitchCounter = frac;
+    return block;
 }

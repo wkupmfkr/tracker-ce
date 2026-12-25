@@ -6,11 +6,16 @@
 #include "util_string.h"
 #include <cr_section_macros.h>
 #include <vector>
+#include <cstring>
+#include <cmath>
 
 __NOINIT(EXTERNAL_RAM) static char s_drawWaveformPath[PATCH_SIZE];
 
 // waveform draw import
 uint32_t samplesCount = 0;
+static uint32_t waveformRate = 44100, waveformDataOffset = 0;
+static uint16_t waveformFrom = 0, waveformTo = MAX_16BIT;
+uint32_t cFileManager::getImportingSampleRate() { return waveformRate; }
 uint32_t waveformfileSizeLeft = 0;
 int waveformChannels = 0;
 float waveformStepSamples;
@@ -66,7 +71,17 @@ void cFileManager::drawSampleWaveformInit()
 
     size_t fileAvailable = fileSystem->getFileAvailable(wavfile);
 
+    waveformRate = wavHeader.sampleRate;
+    waveformChannels = wavHeader.numChannels;
+    waveformDataOffset = fileSystem->getFileSize(wavfile) - fileAvailable;
     waveBytesPerSample = (wavHeader.bitsPerSample / 8) * wavHeader.numChannels;
+    if (!waveBytesPerSample || !waveformRate || wavHeader.numChannels > 2 ||
+        !(wavHeader.bitsPerSample == 8 || wavHeader.bitsPerSample == 16 || wavHeader.bitsPerSample == 24 || wavHeader.bitsPerSample == 32)) {
+        fileSystem->closeFile(wavfile, false);
+        stopOperationWithError(fmDrawingSampleWaveformError); return;
+    }
+    for (auto p : *waveformStepLower) memset(p, 0, 600);
+    for (auto p : *waveformStepUpper) memset(p, 0, 600);
     waveformBitsPerSample = wavHeader.bitsPerSample;
     waveformAudioFormat = wavHeader.AudioFormat;
     waveformfileSizeLeft =
@@ -81,20 +96,9 @@ void cFileManager::drawSampleWaveformInit()
                                std::min<int>(wavHeader.numChannels, waveformStepUpper->size()),
                              waveformStepUpper->end());
 
-    if (samplesCount == 0 || waveformfileSizeLeft == 0)
-    {
-        status = fmDrawingSampleWaveformEnd;
-        currentOperationStep = 0;
-        currentOperation = fmNoOperation;
-        waveformStepLower->clear();
-        waveformStepUpper->clear();
-
-        if (fileSystem->isFileOpen(wavfile))
-        {
-            fileSystem->closeFile(wavfile, false);
-        }
-
-        return;
+    if (samplesCount == 0 || waveformfileSizeLeft == 0) {
+        fileSystem->closeFile(wavfile, false);
+        stopOperationWithError(fmDrawingSampleWaveformError); return;
     }
 
     waveformStepSamples = samplesCount / 600.0f;
@@ -110,50 +114,26 @@ void cFileManager::drawSampleWaveformInit()
 
 void cFileManager::drawSampleWaveformUpdate()
 {
-    if (fileSystem->isFileOpen(wavfile))
-    {
-        uint32_t samplein;
-        int16_t sampleout;
-
-        while (waveformIndex < 600 &&
-               (waveformStepSamples * waveformIndex) < (waveformfileSizeLeft / waveBytesPerSample))
-        {
-            assert(waveformStepLower->size() == waveformStepUpper->size());
-            for (int channel = 0; channel < (int)waveformStepLower->size(); channel++)
-            {
-                fileSystem->readFile(&samplein, 4, wavfile);
-                sampleout = getConvertedSample(samplein);
-
-                if (sampleout > 0)
-                {
-                    (*waveformStepUpper)[channel][waveformIndex] = sampleout / 300;
-                    (*waveformStepLower)[channel][waveformIndex] = -(sampleout / 300);
-                }
-                else if (sampleout < 0)
-                {
-                    (*waveformStepUpper)[channel][waveformIndex] = -(sampleout / 300);
-                    (*waveformStepLower)[channel][waveformIndex] = sampleout / 300;
-                }
-                else
-                {
-                    (*waveformStepUpper)[channel][waveformIndex] = 0;
-                    (*waveformStepLower)[channel][waveformIndex] = 0;
-                }
-
-                fileSystem->seekFileCur((waveBytesPerSample / (int)waveformStepLower->size() - 4),
-                                        wavfile);
+    if (!fileSystem->isFileOpen(wavfile)) { stopOperationWithError(fmDrawingSampleWaveformError); return; }
+    // Bound SD work per UI tick; each zoom reads the requested source range anew.
+    const uint32_t first = uint64_t(samplesCount) * waveformFrom / MAX_16BIT;
+    const uint32_t end = uint64_t(samplesCount) * waveformTo / MAX_16BIT;
+    const uint32_t span = std::max<uint32_t>(1, end - first);
+    const int sampleBytes = waveformBitsPerSample / 8;
+    for (int batch = 0; batch < 32 && waveformIndex < 600; ++batch, ++waveformIndex) {
+        const uint32_t frame = std::min(samplesCount - 1, first + uint32_t(uint64_t(span) * waveformIndex / 600));
+        for (int ch = 0; ch < int(waveformStepLower->size()); ++ch) {
+            uint32_t input = 0;
+            if (!fileSystem->seekFile(waveformDataOffset + frame * waveBytesPerSample + ch * sampleBytes, wavfile) ||
+                fileSystem->readFile(&input, sampleBytes, wavfile) != size_t(sampleBytes)) {
+                fileSystem->closeFile(wavfile, false); stopOperationWithError(fmDrawingSampleWaveformError); return;
             }
-
-            waveformIndex++;
-            fileSystem->seekFileCur((uint32_t)waveformStepSamples * waveBytesPerSample -
-                                      waveformStepLower->size() * waveBytesPerSample,
-                                    wavfile);
+            int amplitude = std::abs(int(getConvertedSample(input))) / 300;
+            (*waveformStepUpper)[ch][waveformIndex] = amplitude;
+            (*waveformStepLower)[ch][waveformIndex] = -amplitude;
         }
     }
-
-    fileSystem->closeFile(wavfile, false);
-
-    moveToNextOperationStep();
+    if (waveformIndex == 600) { fileSystem->closeFile(wavfile, false); moveToNextOperationStep(); }
 }
 
 static inline int16_t getConvertedSample(uint32_t& sample)
@@ -197,7 +177,7 @@ void cFileManager::drawSampleWaveformFinish()
 
 bool cFileManager::drawSampleWaveform(const char* filePath,
                                       std::vector<int8_t*>& lower,
-                                      std::vector<int8_t*>& upper)
+                                      std::vector<int8_t*>& upper, uint16_t from, uint16_t to)
 {
     stopAutosave();
 
@@ -209,6 +189,8 @@ bool cFileManager::drawSampleWaveform(const char* filePath,
         return false;
 
     polystrncpy(s_drawWaveformPath, filePath, sizeof(s_drawWaveformPath));
+    if (to <= from) return false;
+    waveformFrom = from; waveformTo = to;
     waveformStepLower = &lower;
     waveformStepUpper = &upper;
 

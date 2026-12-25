@@ -16,6 +16,7 @@ enum
 };
 
 class Encoder;
+class FileSystem;
 
 class cSampleImporter : public ModuleBase
 {
@@ -268,6 +269,13 @@ class cSampleImporter : public ModuleBase
     uint8_t importApplyStreamButtonLastStyle = 255;
 
     strZoomParams zoom;
+    bool importZoomRedraw = false;
+    bool importGridEnabled = false;
+    uint32_t importSampleRate = 44100;
+    char importZoomText[12] = {};
+    void redrawImportWaveform();
+    void centerImportZoom(int position);
+    void showImportZoom();
     strSpectrumParams params;
 
     uint8_t selectedImportPlace;
@@ -377,6 +385,17 @@ class cSampleImporter : public ModuleBase
     uint8_t replaceSource = 0;
 
     bool addNextOperationWantReplaceInstrument;
+
+    // PNEM CE: More toggles a second row (Delete unused, Save instrument, Build kit); the last two
+    // open CE's file browser (pnemSaveInstrument.cpp)
+    bool pnemMorePage = false; // the second row
+    strLabelData pnemLabelDataMore;
+    void pnemShowRow();        // the More label, and the second row's labels when it's on
+    void pnemRow2Colors();
+    void pnemSaveInstrument();
+    void pnemBuildKit();
+    bool pnemKitSelected();
+    bool pnemSaveStatus(uint8_t status); // Build kit's end
 };
 
 extern cSampleImporter sampleImporter;

@@ -448,8 +448,8 @@ void cInstrumentEditor::setEffectScreenFunct()
     ip->clearButtonsRange(interfaceButton0, interfaceButton7);
     ip->setButtonObj(interfaceButton0, buttonPress, functEffectSelectOverdrive);
     ip->setButtonObj(interfaceButton1, buttonPress, functEffectSelectBitDepth);
-    ip->setButtonObj(interfaceButton2, buttonPress, functEffectSelectReverb);
-    ip->setButtonObj(interfaceButton3, buttonPress, functEffectSelectDelay);
+    ip->setButtonObj(interfaceButton3, buttonPress, functEffectSelectReverb);
+    ip->setButtonObj(interfaceButton2, buttonPress, functEffectSelectDelay);
     ip->setButtonObj(interfaceButton4, buttonPress, functOpenInstrumentSynthesizer);
     ip->setButtonObj(interfaceButton6, buttonPress, functEffectSavePti);
 
@@ -466,8 +466,8 @@ void cInstrumentEditor::changeParamValue(int value, ValueChangeSource source)
         {
             case 0: cInstrumentEditor::changeParamsOverdrive(value); break;
             case 1: cInstrumentEditor::changeParamsBitDepth(value); break;
-            case 2: cInstrumentEditor::changeParamsReverbSend(value); break;
-            case 3: cInstrumentEditor::changeParamsDelaySend(value); break;
+            case 3: cInstrumentEditor::changeParamsReverbSend(value); break;
+            case 2: cInstrumentEditor::changeParamsDelaySend(value); break;
             default: break;
         }
         return;
@@ -980,8 +980,8 @@ static void functDelete(uint8_t state)
             {
                 case 0: IE->setDefaultOverdrive(); break;
                 case 1: IE->setDefaultBitDepth(); break;
-                case 2: IE->setDefaultReverbSend(); break;
-                case 3: IE->setDefaultDelaySend(); break;
+                case 3: IE->setDefaultReverbSend(); break;
+                case 2: IE->setDefaultDelaySend(); break;
             }
 
             return;
@@ -2252,7 +2252,8 @@ bool cInstrumentEditor::isParamShown(int synthPartIdx, SynthInstrumentParamsCC p
 
     std::optional<mtInstrumentEditorMode> modeForParam = paramToMode(paramCcId);
 
-    return modeForParam.has_value() && mode == modeForParam.value() &&
+    return isSynthInstrument(mtProject.values.lastUsedInstrument) &&
+           modeForParam.has_value() && mode == modeForParam.value() &&
            synthPartIdx == instrumentIdxToSynthIdx(mtProject.values.lastUsedInstrument);
 }
 
@@ -2267,9 +2268,9 @@ std::optional<mtInstrumentEditorMode> cInstrumentEditor::paramToMode(
         case SynthInstrumentParamsCC::kMacro4:
         case SynthInstrumentParamsCC::kMacro5:
         case SynthInstrumentParamsCC::kMacro6:
+            return mtInstrumentEditorMode::mtInstEditModeSynthMacros;
         case SynthInstrumentParamsCC::kSynthReverbSend:
         case SynthInstrumentParamsCC::kSynthDelaySend:
-            return mtInstrumentEditorMode::mtInstEditModeSynthMacros;
         case SynthInstrumentParamsCC::kSynthGain:
         case SynthInstrumentParamsCC::kSynthPanning:
             return mtInstrumentEditorMode::mtInstEditModeSynth;
@@ -2892,7 +2893,7 @@ void cInstrumentEditor::lightUpPadBoard()
     if (isBeatSlice)
     {
         for (uint8_t pad = 0;
-             pad < mtProject.instrument[mtProject.values.lastUsedInstrument].sliceNumber;
+             pad < interfacePadsCount && pad < mtProject.instrument[mtProject.values.lastUsedInstrument].sliceNumber;
              pad++)
         {
             padsBacklight.setBackLayer(1, mtConfig.values.padsLightBack, pad);
@@ -3153,13 +3154,13 @@ void cInstrumentEditor::setDefaultValue(uint8_t place)
 
 static void functEffectSelectReverb()
 {
-    IE->selectedPlaceSends = 2;
+    IE->selectedPlaceSends = 3;
     IE->showSendScreenFrame();
 }
 
 static void functEffectSelectDelay()
 {
-    IE->selectedPlaceSends = 3;
+    IE->selectedPlaceSends = 2;
     IE->showSendScreenFrame();
 }
 

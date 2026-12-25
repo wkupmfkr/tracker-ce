@@ -9,6 +9,7 @@
 #include "mtSequencer.h"
 
 #include "fileManager.h"
+#include "SliceSplit.h"
 #include "fileTransfer.h"
 #include "instrumentFileValidation.h"
 
@@ -91,6 +92,8 @@ void cFileManager::update()
 
         case fmReloadSamples: sampleMemoryReload.update(); break;
 
+        case fmSplitSlices: sliceSplit.update(); break;
+        case fmSaveInstrumentToFile: instrumentFileSave.update(); break;
         case fmDrawSampleWaveform: updateDrawSampleWaveform(); break;
 
         default: break;
@@ -138,6 +141,7 @@ uint8_t cFileManager::getProgress()
             break;
         case fmSavingImportingRecordedSound:
         case fmSavingRecordedSound: return recordingSave.getProgress();
+        case fmSavingInstrumentToFile: return instrumentFileSave.getProgress() * 100; // PNEM CE
         default: return 100;
     }
 
@@ -406,6 +410,14 @@ bool cFileManager::importSampleFromSampleEditor(int16_t* memoryAddressL,
       memoryAddressL, memoryAddressR, samplesCount, instrumentIdx);
 }
 
+// PNEM CE: Build kit
+bool cFileManager::saveKitToFile(int first, int last, const char* path)
+{
+    stopAutosave();
+
+    return instrumentFileSave.startKit(first, last, path);
+}
+
 bool cFileManager::reloadSamplesFromWorkspace()
 {
     stopAutosave();
@@ -616,6 +628,11 @@ void cFileManager::clearSampleChanged(uint8_t instrument)
 
 void cFileManager::stopAudioEngine()
 {
+    // ProjectOpen hands off to WorkspaceProjectLoad without resuming audio.
+    // Both phases share one counted IRQ hold, including on the error path.
+    if (audioPausedByFileManager)
+        return;
+
     engine.muteHeadphones();
 
     engine.cutAllVolumeEnvelopes();
@@ -628,11 +645,15 @@ void cFileManager::stopAudioEngine()
     engine.clearReverb();
 
     AudioNoInterrupts();
+    audioPausedByFileManager = true;
 }
 
 void cFileManager::startAudioEngine()
 {
+    if (!audioPausedByFileManager)
+        return;
 
+    audioPausedByFileManager = false;
     AudioInterrupts();
 
     engine.attachUpdateTimer();

@@ -136,7 +136,11 @@ void cSamplePlayback::initDisplayControls()
 void cSamplePlayback::showTitleBar()
 {
     titleBar->show(true);
-    titleBar->setTitle("Sample Playback");
+    titleBar->setTitle(!editorInstrument || editorInstrument->playMode == playModeBeatSlice ||
+                       editorInstrument->playMode == playModeWavetable ? "Sample Playback" :
+                       editorInstrument->cycleLoop() && editorInstrument->cycleTuned() ? "Sample Playback - Auto C3" :
+                       editorInstrument->sampleRootOffset() == 24 ? "Sample Playback - Root C3" :
+                                                                   "Sample Playback - Root C5");
     titleBar->showCurrentInstrumentOnRightLabel();
 }
 
@@ -197,7 +201,7 @@ void cSamplePlayback::showDefaultScreen()
                 display.setControlText(label[1], "Adjust");
                 display.setControlText(label[2], "Add");
                 display.setControlText(label[3], "Remove");
-                display.setControlText(label[4], "Zoom");
+                display.setControlText(label[4], tempoGridEnabled ? "Zoom/Grid" : "Zoom");
                 display.setControlText(label[5], "More");
 
                 display.setControlValue(label[2], 0);
@@ -215,7 +219,11 @@ void cSamplePlayback::showDefaultScreen()
                 display.setControlText(label[1], "Slice");
                 display.setControlText(label[2], "No of Slices");
                 display.setControlText(label[3], "Play Thru");
-                display.setControlText(label[4], "");
+                bool canSplit = editorInstrument->playMode == playModeBeatSlice;
+                display.setControlText(label[4], canSplit ? "Split" : "");
+                display.setControlText2(label[4], canSplit ? "To slots" : "");
+                display.setControlStyle2(label[4], controlStyleCenterX | controlStyleCenterY | controlStyleFont3);
+                display.setControlColors(label[4], display.getTheme().activeButtonLabelsColors);
                 display.setControlText(label[5], "More");
 
                 display.setControlText2(label[0], "Auto");
@@ -259,7 +267,7 @@ void cSamplePlayback::showDefaultScreen()
             showGrainLengthValue();
             showShapeText();
             showLoopTypeText();
-            display.setControlText2(label[0], "-");
+            display.setControlText2(label[0], editorInstrument->cycleLoop() && editorInstrument->cycleTuned() ? "Auto C3" : "-");
         }
         else
         {
@@ -274,7 +282,7 @@ void cSamplePlayback::showDefaultScreen()
             display.setControlText(label[2], "");
             display.setControlText(label[3], "");
             display.setControlText(label[4], "End");
-            display.setControlText(label[5], "Zoom");
+            display.setControlText(label[5], tempoGridEnabled ? "Zoom/Grid" : "Zoom");
 
             display.setControlShow(pointsControl);
             display.refreshControl(pointsControl);
@@ -297,7 +305,7 @@ void cSamplePlayback::showDefaultScreen()
             processWavetableCursor(editorInstrument->wavetableCurrentWindow);
             hideWavetablePositionCursor();
 
-            display.setControlText2(label[0], "-");
+            display.setControlText2(label[0], editorInstrument->cycleLoop() && editorInstrument->cycleTuned() ? "Auto C3" : "-");
         }
     }
     else
@@ -412,10 +420,17 @@ void cSamplePlayback::activateLabelsBorder()
 //==============================================================================================================
 void cSamplePlayback::showWavetablePosition()
 {
-    if (refreshWavetablePosition)
-        sprintf(wavetablePositionText, "%d", (int)currentEnvelopeWtPos);
-    else
-        sprintf(wavetablePositionText, "%d", (int)editorInstrument->wavetableCurrentWindow);
+    const float shown = refreshWavetablePosition ? currentEnvelopeWtPos : editorInstrument->wtBase();
+    if (editorInstrument->linearWT())
+    {
+        const unsigned p = unsigned(editorInstrument->wtClamp(shown)*100.f+.5f);
+        snprintf(wavetablePositionText, sizeof(wavetablePositionText), "%u.%02u", p/100, p%100);
+    }
+    else snprintf(wavetablePositionText, sizeof(wavetablePositionText), "%d", int(shown));
+    display.setControlText(label[3], "Morph");
+    display.setControlText2(label[3], editorInstrument->linearWT() ? "Linear" : "Step");
+    display.setControlShow(label[3]);
+    display.refreshControl(label[3]);
 
     display.setControlText2(label[1], wavetablePositionText);
     display.setControlShow(label[1]);
@@ -584,7 +599,7 @@ void cSamplePlayback::showPreviewValue()
 
 void cSamplePlayback::hidePreviewValue()
 {
-    display.setControlText2(label[0], "-");
+    display.setControlText2(label[0], editorInstrument->cycleLoop() && editorInstrument->cycleTuned() ? "Auto C3" : "-");
     display.setControlShow(label[0]);
     display.refreshControl(label[0]);
 }
@@ -674,7 +689,7 @@ void cSamplePlayback::showSlicesSelectValue()
     }
     else
     {
-        display.setControlText2(label[0], "-");
+        display.setControlText2(label[0], editorInstrument->cycleLoop() && editorInstrument->cycleTuned() ? "Auto C3" : "-");
     }
 
     display.setControlShow(label[0]);

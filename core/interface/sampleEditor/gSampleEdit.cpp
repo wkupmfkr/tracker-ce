@@ -166,7 +166,7 @@ void cSampleEditor::showMainScreen()
     {
         display.setControlText(label[0], "Start");
         display.setControlText(label[1], "End");
-        display.setControlText(label[2], "Zoom");
+        display.setControlText(label[2], isTempoGridEnabled() ? "Zoom/Grid" : "Zoom");
         showStartPointText();
         showEndPointText();
         showZoomText();

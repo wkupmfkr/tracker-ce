@@ -79,6 +79,42 @@ void cGraphicProcessing::spectrumChangeZoom(int16_t value,
         zoom->zoomValue = sampleLength / ((zoom->zoomResolution) * 600.0);
 }
 
+// Cover the complete sample, including the remainder of length / 600.
+static void fullSpectrum(const int16_t* data, uint32_t n, strTrackerSpectrum* spectrum)
+{
+    if (!spectrum) return;
+    uint32_t first = 0, carry = 0;
+    const uint32_t stride = n / 600, remainder = n % 600;
+    for (unsigned i = 0; i < 600; ++i)
+    {
+        carry += remainder;
+        uint32_t last = first + stride;
+        if (carry >= 600) { ++last; carry -= 600; }
+        int16_t low = 0, up = 0;
+        if (data && n && n < 600)
+        {
+            const uint32_t at = i * (n - 1);
+            const uint32_t k = at / 599, weight = at % 599;
+            low = up = (data[k] * int(599-weight) + data[k+(weight != 0)] * int(weight)) / 599;
+        }
+        else if (data && n)
+        {
+            const uint32_t step = 1 + (last-first-1)/200;
+            for (uint32_t k = first; k < last; k += step)
+            {
+                if (data[k] > up) up = data[k];
+                if (data[k] < low) low = data[k];
+            }
+            if (data[last-1] > up) up = data[last-1];
+            if (data[last-1] < low) low = data[last-1];
+        }
+        spectrum->upperData[i] = up / 300;
+        spectrum->lowerData[i] = low / 300;
+        first = last;
+    }
+    spectrum->spectrumType = n < 3600 ? 1 : 0;
+}
+
 void cGraphicProcessing::processSpectrum(strSpectrumParams* params,
                                          strZoomParams* zoom,
                                          strTrackerSpectrum* spectrum)
@@ -159,7 +195,7 @@ void cGraphicProcessing::processSpectrum(strSampleMemory* sampleMemory,
                                          strZoomParams* zoom,
                                          strTrackerSpectrum* spectrum,
                                          strSampleMemory::Channel channel,
-                                         uint32_t wt_pos)
+                                         float wtPosition)
 {
     // uwaga tu wazna kolejnosc + do sprawdzenia
     if (mtProject.values.lastUsedInstrument < 0 ||
@@ -187,8 +223,11 @@ void cGraphicProcessing::processSpectrum(strSampleMemory* sampleMemory,
         uint16_t windowSize =
           instrument->sample.wavetable_window_size; // instrument->sample.wavetable_window_size;
 
-        if (wt_pos * windowSize > instrument->sample.length || windowSize == 0)
-            return;
+        const float position = instrument->wtClamp(wtPosition);
+        const uint32_t wt_pos = uint32_t(position);
+        if (!windowSize || uint64_t(wt_pos) * windowSize >= instrument->sample.length)
+            return fullSpectrum(nullptr, 0, spectrum);
+        const uint32_t count = std::min<uint32_t>(windowSize, instrument->sample.length - wt_pos * windowSize);
 
         if (sampleMemory->isStreamed)
         {
@@ -203,41 +242,21 @@ void cGraphicProcessing::processSpectrum(strSampleMemory* sampleMemory,
         }
         else
         {
-            sampleData = sampleMemory->address[channel] + (wt_pos * windowSize);
-        }
-
-        float resolution = windowSize / 600.0;
-
-        int16_t up = 0;
-        int16_t low = 0;
-        float step = 0;
-
-        for (uint16_t i = 0; i < 600; i++)
-        {
-            low = up = 0; //*(sampleData+step);
-
-            for (uint16_t j = 0; j < resolution; j++)
+            sampleData = sampleMemory->address[channel] ? sampleMemory->address[channel] + (wt_pos * windowSize) : nullptr;
+            // UI-only preview. Reuse the existing zoom scratch after checking both windows.
+            if (instrument->linearWT() && sampleData && position > wt_pos && windowSize <= 2048 &&
+                uint64_t(wt_pos+2)*windowSize <= instrument->sample.length &&
+                (!sampleMemory->ramFrames || uint64_t(wt_pos+2)*windowSize <= sampleMemory->ramFrames))
             {
-                int16_t sample = *(sampleData + (uint32_t)step + j);
-
-                if (sample > up)
-                    up = sample;
-                else if (sample < low)
-                    low = sample;
+                const int mix = int((position - wt_pos)*16384.f+.5f);
+                for (uint32_t j=0;j<windowSize;++j)
+                    s_zoomReadBuf[j] = int16_t((sampleData[j]*(16384-mix) +
+                                               sampleData[j+windowSize]*mix + 8192) >> 14);
+                sampleData = s_zoomReadBuf;
             }
-            step += resolution;
-
-            up = up / 300;
-            low = low / 300;
-
-            spectrum->upperData[i] = up;
-            spectrum->lowerData[i] = low;
         }
 
-        // if(resolution <= 1)
-        spectrum->spectrumType = 1;
-        // else spectrum.spectrumType = 0;
-
+        fullSpectrum(sampleData, sampleMemory->isStreamed ? std::min<uint32_t>(count,4096) : count, spectrum);
         return;
     }
 
@@ -450,8 +469,7 @@ void cGraphicProcessing::processSpectrum(int16_t* address,
         zoom->zoomWidth = MAX_16BIT;
         zoom->zoomStart = 0;
         zoom->zoomEnd = MAX_16BIT;
-        sampleData = address;
-        resolution = length / 600;
+        return fullSpectrum(address, length, spectrum);
     }
 
     int16_t up = 0;

@@ -57,6 +57,15 @@ AUDIO_CORE_RAM audio_block_t* AudioPlayMemory::updateLoopBackwardNormal()
 
         int32_t currentInterpolationFraction;
 
+        // PNEM: Loop crossfade, once the loop plays backwards: the zone above the loop start,
+        // mixed with the frames above the loop end (up to the sample's last frame)
+        const LoopCrossfadeZone xfade = LoopCrossfadeZone::down(
+          loopCrossfadeFrames(),
+          loopStartPoint,
+          (int32_t)constrainsInSamples.loopPoint2,
+          (int32_t)currentSampleLength - 1 -
+            (int32_t)(pointsInSamples.start + constrainsInSamples.loopPoint2));
+
         // Fast path (not streamed, no glide): the playhead state lives in locals for the whole block and the
         // members are written back once, so the int16 stores through out cannot alias it. Same arithmetic as below.
         if (!currentIsStreamed && !constrainsInSamples.pitchSmoothing)
@@ -82,8 +91,16 @@ AUDIO_CORE_RAM audio_block_t* AudioPlayMemory::updateLoopBackwardNormal()
                     currentInterpolationFraction = (currentFractionPitchCounter < 0)
                                                      ? -currentFractionPitchCounter
                                                      : currentFractionPitchCounter;
-                    *out++ = (int32_t)currentSampelValue +
+                    int16_t sampleOut = (int32_t)currentSampelValue +
                              (int32_t)(((currentInterpolationFraction >> 2) * interpolationDif) >> 14);
+                    if (loopBackwardFlag && xfade.covers(iPitchCounter))
+                    {
+                        sampleOut = xfade.mix(
+                          sampleOut,
+                          readInterpolatedAtRel(in, iPitchCounter + xfade.across, interpOffset, currentInterpolationFraction),
+                          xfade.depth(iPitchCounter));
+                    }
+                    *out++ = sampleOut;
                     if (!loopBackwardFlag)
                     {
                         iPitchCounter += castPitchControl;
@@ -178,8 +195,16 @@ AUDIO_CORE_RAM audio_block_t* AudioPlayMemory::updateLoopBackwardNormal()
                                                      ? -currentFractionPitchCounter
                                                      : currentFractionPitchCounter;
 
-                    *out++ = (int32_t)currentSampelValue +
+                    int16_t sampleOut = (int32_t)currentSampelValue +
                              (int32_t)(((currentInterpolationFraction >> 2) * interpolationDif) >> 14);
+                    if (loopBackwardFlag && xfade.covers(iPitchCounter))
+                    {
+                        sampleOut = xfade.mix(
+                          sampleOut,
+                          readInterpolatedAtRel(in, iPitchCounter + xfade.across, interpOffset, currentInterpolationFraction),
+                          xfade.depth(iPitchCounter));
+                    }
+                    *out++ = sampleOut;
 
                     if (!loopBackwardFlag)
                     {
@@ -282,6 +307,17 @@ AUDIO_CORE_RAM audio_block_t* AudioPlayMemory::updateLoopBackwardReverse()
         int32_t interpOffset = loopBackwardFlag ? 1 : -1;
         int32_t currentInterpolationFraction;
 
+        // PNEM: Loop crossfade, once the loop plays forwards: the zone below the loop end, mixed
+        // with the frames below the loop start (where the render jumps to; down to the sample's
+        // first frame)
+        const int32_t xfadeTarget =
+          constrainsInSamples.loopPoint1 ? (int32_t)constrainsInSamples.loopPoint1 : 1;
+        const LoopCrossfadeZone xfade =
+          LoopCrossfadeZone::up(loopCrossfadeFrames(),
+                                loopEndPoint,
+                                xfadeTarget,
+                                (int32_t)pointsInSamples.start + xfadeTarget);
+
         // Fast path (not streamed, no glide): the playhead state lives in locals for the whole block and the
         // members are written back once, so the int16 stores through out cannot alias it. Same arithmetic as below.
         if (!currentIsStreamed && !constrainsInSamples.pitchSmoothing)
@@ -306,8 +342,16 @@ AUDIO_CORE_RAM audio_block_t* AudioPlayMemory::updateLoopBackwardReverse()
                     currentInterpolationFraction = (currentFractionPitchCounter < 0)
                                                      ? -currentFractionPitchCounter
                                                      : currentFractionPitchCounter;
-                    *out++ = (int32_t)currentSampelValue +
+                    int16_t sampleOut = (int32_t)currentSampelValue +
                              (int32_t)(((currentInterpolationFraction >> 2) * interpolationDif) >> 14);
+                    if (loopBackwardFlag && xfade.covers(iPitchCounter))
+                    {
+                        sampleOut = xfade.mix(
+                          sampleOut,
+                          readInterpolatedAtRel(in, iPitchCounter + xfade.across, interpOffset, currentInterpolationFraction),
+                          xfade.depth(iPitchCounter));
+                    }
+                    *out++ = sampleOut;
                     if (!loopBackwardFlag)
                     {
                         iPitchCounter += castPitchControl;
@@ -405,8 +449,16 @@ AUDIO_CORE_RAM audio_block_t* AudioPlayMemory::updateLoopBackwardReverse()
                                                      ? -currentFractionPitchCounter
                                                      : currentFractionPitchCounter;
 
-                    *out++ = (int32_t)currentSampelValue +
+                    int16_t sampleOut = (int32_t)currentSampelValue +
                              (int32_t)(((currentInterpolationFraction >> 2) * interpolationDif) >> 14);
+                    if (loopBackwardFlag && xfade.covers(iPitchCounter))
+                    {
+                        sampleOut = xfade.mix(
+                          sampleOut,
+                          readInterpolatedAtRel(in, iPitchCounter + xfade.across, interpOffset, currentInterpolationFraction),
+                          xfade.depth(iPitchCounter));
+                    }
+                    *out++ = sampleOut;
 
                     if (!loopBackwardFlag)
                     {

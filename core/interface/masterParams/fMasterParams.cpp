@@ -1,3 +1,4 @@
+#include "pnemLive.h"
 #include "mtAudioEngine.h"
 #include "mtConfig.h"
 #include "mtPadBoard.h"
@@ -80,16 +81,9 @@ static void functSwitchModeMaster(uint8_t state);
 static void functSoloMute(uint8_t state);
 static void functSoloMuteTrack(uint8_t n, uint8_t state);
 // mixer delay reverb
-static void functSoloMuteDelay(uint8_t state);
-static void functSoloMuteReverb(uint8_t state);
-static void functSoloMuteDryMix(uint8_t state);
-static void functSoloMuteLineIn(uint8_t state);
+static void functBusButton(uint8_t slot, uint8_t state);
+static void editBusLevels(int delta, bool reset);
 static void functSoloMuteDelayReverb(uint8_t state);
-#ifdef FEATURE_SYNTH
-static void functSelectSynth1(uint8_t state);
-static void functSelectSynth2(uint8_t state);
-static void functSelectSynth3(uint8_t state);
-#endif
 
 // MASTER EDIT FUNCTIONS
 void changeVolume(int16_t value);
@@ -141,13 +135,11 @@ static elapsedMillis refreshTimer;
 
 void cMasterParams::onMaxTracksChanged(uint8_t maxTracks)
 {
-    (void)maxTracks;
     const uint8_t activeSampleTracks = getProjectActiveSampleTracks();
-
-    if (soloTrack >= static_cast<int8_t>(activeSampleTracks) && soloTrack < kSampleTracks)
-    {
-        soloTrack = -1;
-    }
+    engine.patternSoloTracks &= (1u << maxTracks) - 1u;
+    engine.soloSources &= ~((0xffu << activeSampleTracks) & 0xffu);
+    for (uint8_t i = 0; i < activeSampleTracks; ++i)
+        engine.muteTrack(i, mtProject.values.trackMute[i]);
 
     for (uint8_t i = activeSampleTracks; i < kSampleTracks; i++)
     {
@@ -172,6 +164,7 @@ void cMasterParams::update()
     }
     else if (displayType == displayMode::mixerDelayReverb && !keyboardManager.getState())
     {
+        for (int track = 0; track < 8; ++track) calcTrackLevel(track);
         calcDelayLevel();
         calcReverbLevel();
         calcLineInLevel();
@@ -191,6 +184,9 @@ void cMasterParams::update()
     if (refreshTimer < 50)
         return;
     refreshTimer = 0;
+    if (displayType == displayMode::midiMixer && !keyboardManager.getState() &&
+        !mtMenuPopup.isPopupVisible())
+        updateMidiMeters();
 
     if (displayType == displayMode::mixer && !keyboardManager.getState())
     {
@@ -208,55 +204,7 @@ void cMasterParams::update()
     else if (displayType == displayMode::mixerDelayReverb && !keyboardManager.getState() &&
              !mtMenuPopup.isPopupVisible())
     {
-        for (uint8_t i = 0; i < 2; i++)
-        {
-            if (delayLevel[i].value != delayLevel[i].lastValue)
-            {
-                showLevelBar(delayVolumeScreenPosition + i * 4, &delayLevel[i]);
-            }
-            delayLevel[i].lastValue = delayLevel[i].value;
-        }
-
-        for (uint8_t i = 0; i < 2; i++)
-        {
-            if (reverbLevel[i].value != reverbLevel[i].lastValue)
-            {
-                showLevelBar(reverbVolumeScreenPosition + i * 4, &reverbLevel[i]);
-            }
-            reverbLevel[i].lastValue = reverbLevel[i].value;
-        }
-
-        for (uint8_t i = 0; i < 2; i++)
-        {
-            if (lineInLevel[i].value != lineInLevel[i].lastValue)
-            {
-                showLevelBar(lineInVolumeScreenPosition + i * 4, &lineInLevel[i]);
-            }
-            lineInLevel[i].lastValue = lineInLevel[i].value;
-        }
-
-        for (uint8_t i = 0; i < 2; i++)
-        {
-            if (dryMixLevel[i].value != dryMixLevel[i].lastValue)
-            {
-                showLevelBar(dryMixVolumeScreenPosition + i * 4, &dryMixLevel[i]);
-            }
-            dryMixLevel[i].lastValue = dryMixLevel[i].value;
-        }
-
-#ifdef FEATURE_SYNTH
-        static constexpr int kSynthOffset = 8;
-        for (int synthIdx = 0; synthIdx < kSynthParts; synthIdx++)
-        {
-
-            if (synthLevel[synthIdx].value != synthLevel[synthIdx].lastValue)
-            {
-                showLevelBar(kSynthOffset + synthIdx, &synthLevel[synthIdx]);
-                synthLevel[synthIdx].lastValue = synthLevel[synthIdx].value;
-            }
-        }
-#endif
-
+        drawBusMeters(false);
         display.synchronizeRefresh();
     }
 
@@ -288,6 +236,8 @@ void cMasterParams::start(uint32_t options)
     else if (moduleMode == 2)
         displayType = displayMode::mixer;
     else if (moduleMode == 3)
+        displayType = displayMode::midiMixer;
+    else if (moduleMode == 4)
         displayType = displayMode::mixerDelayReverb;
 
     //--------------------------------------------------------------------
@@ -318,9 +268,9 @@ void cMasterParams::start(uint32_t options)
     setMasterScreenFunct();
     activateLabelsBorder();
 
-    if (displayType == displayMode::mixer)
+    if (displayType == displayMode::mixer || displayType == displayMode::midiMixer)
     {
-        switchToMixer();
+        switchToMixer(displayType == displayMode::midiMixer);
     }
     else if (displayType == displayMode::masterValues)
     {
@@ -366,8 +316,7 @@ void cMasterParams::hideControlsUnderMiniMenu()
 
 uint8_t cMasterParams::getCurrentModeIdx()
 {
-    return displayType == displayMode::masterValues ? 0
-                                                    : (displayType == displayMode::mixer ? 1 : 2);
+    return static_cast<uint8_t>(displayType);
 }
 
 void cMasterParams::setMasterScreenFunct()
@@ -478,6 +427,11 @@ static void functEncoder(int16_t value)
     }
 #endif
 
+    if (MP->displayType == cMasterParams::displayMode::midiMixer)
+    {
+        MP->changeMidiLevels(value);
+        return;
+    }
     if (MP->displayType == cMasterParams::displayMode::mixer)
     {
         const uint8_t activeSampleTracks = getProjectActiveSampleTracks();
@@ -494,36 +448,7 @@ static void functEncoder(int16_t value)
 
     if (MP->displayType == cMasterParams::displayMode::mixerDelayReverb)
     {
-        if (MP->delayIsEdited)
-        {
-            MP->changeDelayVolume(value);
-            MP->ignoreMuteReleaseDelay = true;
-        }
-        if (MP->reverbIsEdited)
-        {
-            MP->changeReverbVolume(value);
-            MP->ignoreMuteReleaseReverb = true;
-        }
-        if (MP->dryMixIsEdited)
-        {
-            MP->changeDryMixVolume(value);
-            MP->ignoreMuteReleaseDryMix = true;
-        }
-        if (MP->lineInIsEdited)
-        {
-            MP->changeLineInVolume(value);
-            MP->ignoreMuteReleaseLineIn = true;
-        }
-
-#ifdef FEATURE_SYNTH
-        for (int synthIdx = 0; synthIdx < kSynthParts; synthIdx++)
-        {
-            if (MP->synthGainIsEdited[synthIdx])
-            {
-                MP->changeSynthGain(synthIdx, value);
-            }
-        }
-#endif
+        editBusLevels(value, false);
         return;
     }
 
@@ -589,6 +514,10 @@ static void functEncoder(int16_t value)
 
 static void functLeft()
 {
+    if (MP->displayType == cMasterParams::displayMode::midiMixer)
+    {
+        return;
+    }
     if (MP->displayType == cMasterParams::displayMode::mixer)
     {
         return;
@@ -653,6 +582,10 @@ static void functLeft()
 
 static void functRight()
 {
+    if (MP->displayType == cMasterParams::displayMode::midiMixer)
+    {
+        return;
+    }
     if (MP->displayType == cMasterParams::displayMode::mixer)
     {
         return;
@@ -717,6 +650,11 @@ static void functRight()
 
 static void functUp()
 {
+    if (MP->displayType == cMasterParams::displayMode::midiMixer)
+    {
+        MP->changeMidiLevels(1);
+        return;
+    }
     if (MP->displayType == cMasterParams::displayMode::mixer)
     {
         const uint8_t activeSampleTracks = getProjectActiveSampleTracks();
@@ -734,36 +672,7 @@ static void functUp()
 
     if (MP->displayType == cMasterParams::displayMode::mixerDelayReverb)
     {
-        if (MP->delayIsEdited)
-        {
-            MP->changeDelayVolume(1);
-            MP->ignoreMuteReleaseDelay = true;
-        }
-        if (MP->reverbIsEdited)
-        {
-            MP->changeReverbVolume(1);
-            MP->ignoreMuteReleaseReverb = true;
-        }
-        if (MP->dryMixIsEdited)
-        {
-            MP->changeDryMixVolume(1);
-            MP->ignoreMuteReleaseDryMix = true;
-        }
-        if (MP->lineInIsEdited)
-        {
-            MP->changeLineInVolume(1);
-            MP->ignoreMuteReleaseLineIn = true;
-        }
-#ifdef FEATURE_SYNTH
-        for (int synthIdx = 0; synthIdx < kSynthParts; synthIdx++)
-        {
-            if (MP->synthGainIsEdited[synthIdx])
-            {
-                MP->changeSynthGain(synthIdx, 1);
-            }
-        }
-#endif
-
+        editBusLevels(1, false);
         return;
     }
 
@@ -823,6 +732,11 @@ static void functUp()
 
 static void functDown()
 {
+    if (MP->displayType == cMasterParams::displayMode::midiMixer)
+    {
+        MP->changeMidiLevels(-1);
+        return;
+    }
     if (MP->displayType == cMasterParams::displayMode::mixer)
     {
         const uint8_t activeSampleTracks = getProjectActiveSampleTracks();
@@ -840,35 +754,7 @@ static void functDown()
 
     if (MP->displayType == cMasterParams::displayMode::mixerDelayReverb)
     {
-        if (MP->delayIsEdited)
-        {
-            MP->changeDelayVolume(-1);
-            MP->ignoreMuteReleaseDelay = true;
-        }
-        if (MP->reverbIsEdited)
-        {
-            MP->changeReverbVolume(-1);
-            MP->ignoreMuteReleaseReverb = true;
-        }
-        if (MP->dryMixIsEdited)
-        {
-            MP->changeDryMixVolume(-1);
-            MP->ignoreMuteReleaseDryMix = true;
-        }
-        if (MP->lineInIsEdited)
-        {
-            MP->changeLineInVolume(-1);
-            MP->ignoreMuteReleaseLineIn = true;
-        }
-#ifdef FEATURE_SYNTH
-        for (int synthIdx = 0; synthIdx < kSynthParts; synthIdx++)
-        {
-            if (MP->synthGainIsEdited[synthIdx])
-            {
-                MP->changeSynthGain(synthIdx, -1);
-            }
-        }
-#endif
+        editBusLevels(-1, false);
         return;
     }
 
@@ -928,6 +814,11 @@ static void functDown()
 
 static void functDelete()
 {
+    if (MP->displayType == cMasterParams::displayMode::midiMixer)
+    {
+        MP->changeMidiLevels(0, true);
+        return;
+    }
     if (MP->displayType == cMasterParams::displayMode::mixer)
     {
         const uint8_t activeSampleTracks = getProjectActiveSampleTracks();
@@ -944,37 +835,7 @@ static void functDelete()
 
     if (MP->displayType == cMasterParams::displayMode::mixerDelayReverb)
     {
-        if (MP->delayIsEdited)
-        {
-            MP->setDefaultDelayVolume();
-            MP->ignoreMuteReleaseDelay = true;
-        }
-        if (MP->reverbIsEdited)
-        {
-            MP->setDefaultReverbVolume();
-            MP->ignoreMuteReleaseReverb = true;
-        }
-        if (MP->dryMixIsEdited)
-        {
-            MP->setDefaultDryMixVolume();
-            ;
-            MP->ignoreMuteReleaseDryMix = true;
-        }
-        if (MP->lineInIsEdited)
-        {
-            MP->setDefaultLineInVolume();
-            MP->ignoreMuteReleaseLineIn = true;
-        }
-
-#ifdef FEATURE_SYNTH
-        for (int synthIdx = 0; synthIdx < kSynthParts; synthIdx++)
-        {
-            if (MP->synthGainIsEdited[synthIdx])
-            {
-                MP->setDefaultSynthGain(synthIdx);
-            }
-        }
-#endif
+        editBusLevels(0, true);
         return;
     }
 
@@ -1166,6 +1027,10 @@ void cMasterParams::switchScreen()
     }
     else if (displayType == cMasterParams::displayMode::mixer)
     {
+        switchToMixer(true);
+    }
+    else if (displayType == displayMode::midiMixer)
+    {
         switchToMixerDelayReverb();
     }
 }
@@ -1174,9 +1039,9 @@ void cMasterParams::returnToScreen()
 {
     selectedPlace = selectedPlaceBeforeMasterPress;
 
-    if (displayTypeBeforeMasterPress == displayMode::mixer)
+    if (displayTypeBeforeMasterPress == displayMode::mixer || displayTypeBeforeMasterPress == displayMode::midiMixer)
     {
-        switchToMixer();
+        switchToMixer(displayTypeBeforeMasterPress == displayMode::midiMixer);
     }
     else if (displayTypeBeforeMasterPress == displayMode::masterValues)
     {
@@ -1220,8 +1085,11 @@ void cMasterParams::switchToMaster()
 
     showMasterScreen();
 }
-void cMasterParams::switchToMixer()
+void cMasterParams::switchToMixer(bool midi)
 {
+    memset(trackIsEdited, 0, sizeof(trackIsEdited));
+    memset(ignoreMuteRelease, 0, sizeof(ignoreMuteRelease));
+    isSolo = buttons->isButtonPressed(interfaceButtonShift);
     ip->clearButtonsRange(interfaceButton0, interfaceButton7);
 
     ip->setButtonObj(interfaceButton0, functSoloMuteTrack);
@@ -1242,7 +1110,13 @@ void cMasterParams::switchToMixer()
     ip->setButtonObj(interfaceButtonRec, buttonPress, functEditModeToggle);
 
     editTrackNameMode = 0;
-    displayType = displayMode::mixer;
+    displayType = midi ? displayMode::midiMixer : displayMode::mixer;
+    if (midi)
+        for (int i = 0; i < 8; ++i)
+        {
+            midiLastEvent[i] = trkrLive::attack[i];
+            midiPeak[i] = 0;
+        }
 
     keyboardManager.deactivateKeyboard();
 
@@ -1252,18 +1126,14 @@ void cMasterParams::switchToMixer()
 
 void cMasterParams::switchToMixerDelayReverb()
 {
+    memset(trackIsEdited, 0, sizeof(trackIsEdited));
+    memset(ignoreMuteRelease, 0, sizeof(ignoreMuteRelease));
+    isSolo = buttons->isButtonPressed(interfaceButtonShift);
     ip->clearButtonsRange(interfaceButton0, interfaceButton7);
     ip->clearButton(interfaceButtonRec);
 
-    ip->setButtonObj(interfaceButton0, functSoloMuteDelay);
-    ip->setButtonObj(interfaceButton1, functSoloMuteReverb);
-    ip->setButtonObj(interfaceButton2, functSoloMuteDryMix);
-    ip->setButtonObj(interfaceButton3, functSoloMuteLineIn);
-#ifdef FEATURE_SYNTH
-    ip->setButtonObj(interfaceButton4, functSelectSynth1);
-    ip->setButtonObj(interfaceButton5, functSelectSynth2);
-    ip->setButtonObj(interfaceButton6, functSelectSynth3);
-#endif
+    for (int slot = 0; slot < globalSlotCount; ++slot)
+        ip->setButtonObj(interfaceButton0 + slot, functBusButton);
     ip->setButtonObj(interfaceButtonShift, functSoloMuteDelayReverb);
 
     ip->setButtonObj(interfaceButtonPlay, buttonPress, functPlayAction);
@@ -1574,7 +1444,9 @@ void cMasterParams::calcDelayLevel()
         localDelayLevel[i] = engine.getDelayRMS(i);
         if (localDelayLevel[i] != -1.0f)
         {
-            calcLevel(&delayLevel[i], localDelayLevel[i]);
+            const auto& v = mtProject.values;
+            const float gain = v.delayMute || engine.outputExcluded(1) ? 0.f : mixAmpLogValues[v.delayVolume];
+            calcLevel(&delayLevel[i], localDelayLevel[i] * gain);
         }
     }
 }
@@ -1586,7 +1458,9 @@ void cMasterParams::calcReverbLevel()
         localReverbLevel[i] = engine.getReverbRMS(i);
         if (localReverbLevel[i] != -1.0f)
         {
-            calcLevel(&reverbLevel[i], localReverbLevel[i]);
+            const auto& v = mtProject.values;
+            const float gain = v.reverbMute || engine.outputExcluded(2) ? 0.f : mixAmpLogValues[v.reverbVolume];
+            calcLevel(&reverbLevel[i], localReverbLevel[i] * gain);
         }
     }
 }
@@ -1626,7 +1500,9 @@ void cMasterParams::calcDryMixLevel()
         localDryMixLevel[i] = engine.getDryMixRMS(i);
         if (localDryMixLevel[i] != -1.0f)
         {
-            calcLevel(&dryMixLevel[i], localDryMixLevel[i]);
+            const auto& v = mtProject.values;
+            const float gain = (v.busMuteBits() & 8) || engine.outputExcluded(0) ? 0.f : mixAmpLogValues[v.busVolume()];
+            calcLevel(&dryMixLevel[i], localDryMixLevel[i] * gain);
         }
     }
 }
@@ -1728,8 +1604,8 @@ void cMasterParams::resetMixerLevels()
     {
         resetLevel(&trackLevel[track]);
 
-        while (instrumentPlayer[track].getRMSValue() != -1.0f)
-            ;
+        // Each meter read consumes the accumulated audio blocks. Do not wait for silence.
+        (void)instrumentPlayer[track].getRMSValue();
     }
 }
 
@@ -1749,20 +1625,15 @@ void cMasterParams::resetMixerDelayReverbLevels()
         }
 #endif
 
-        while (engine.getDelayRMS(channel) != -1.0f)
-            ;
-        while (engine.getReverbRMS(channel) != -1.0f)
-            ;
-        while (engine.getDryMixRMS(channel) != -1.0f)
-            ;
-        while (engine.getLineInRMS(channel) != -1.0f)
-            ;
+        (void)engine.getDelayRMS(channel);
+        (void)engine.getReverbRMS(channel);
+        (void)engine.getDryMixRMS(channel);
+        (void)engine.getLineInRMS(channel);
 
 #ifdef FEATURE_SYNTH
         for (int synthIdx = 0; synthIdx < kSynthParts; synthIdx++)
         {
-            while (engine.getSynthVoiceRMS(channel, synthIdx) != -1.0f)
-                ;
+            (void)engine.getSynthVoiceRMS(channel, synthIdx);
         }
 #endif
     }
@@ -1799,8 +1670,62 @@ static void functSoloMute(uint8_t state)
     }
 }
 
+void cMasterParams::changeMidiLevels(int delta, bool reset)
+{
+    bool changed = false;
+    for (int i = 0; i < getProjectActiveMidiTracks(); ++i)
+    {
+        if (!trackIsEdited[i]) continue;
+        ignoreMuteRelease[i] = true;
+        const int next = int(trkrLive::level(i)) + delta;
+        const uint8_t value = reset || next > 127 ? 127 : next < 0 ? 0 : next;
+        if (!trkrLive::setLevel(i, value)) continue;
+        changed = true;
+        drawMidiValue(i, value);
+    }
+    if (changed)
+    {
+        newFileManager.setProjectStructChanged();
+        display.synchronizeRefresh();
+    }
+}
+
 static void functSoloMuteTrack(uint8_t n, uint8_t state)
 {
+    if (MP->displayType == cMasterParams::displayMode::midiMixer)
+    {
+        static uint8_t soloOnPress = 0;
+        if (n >= getProjectActiveMidiTracks()) return;
+        if (state == buttonPress)
+        {
+            MP->trackIsEdited[n] = true;
+            MP->ignoreMuteRelease[n] = false;
+            if (MP->isSolo) soloOnPress |= 1u << n;
+            else soloOnPress &= ~(1u << n);
+        }
+        else if (state == buttonRelease && MP->trackIsEdited[n])
+        {
+            MP->trackIsEdited[n] = false;
+            if (MP->ignoreMuteRelease[n])
+            {
+                MP->ignoreMuteRelease[n] = false;
+                return;
+            }
+            if (soloOnPress & (1u << n))
+            {
+                engine.patternSoloTracks ^= 1u << (n + 8);
+                for (int i = 0; i < kSampleTracks; ++i)
+                    engine.muteTrack(i, mtProject.values.trackMute[i]);
+            }
+            else
+            {
+                mtProject.values.midiTrackMute[n] = !mtProject.values.midiTrackMute[n];
+                newFileManager.setProjectStructChanged();
+            }
+            MP->showMixerScreen();
+        }
+        return;
+    }
     if (MP->displayType == cMasterParams::displayMode::masterValues)
     {
         return;
@@ -1827,36 +1752,13 @@ static void functSoloMuteTrack(uint8_t n, uint8_t state)
         }
 
         if (MP->isSolo)
-        {
-            if ((uint8_t)MP->soloTrack == n)
-            {
-                MP->soloTrack = -1;
-                for (uint8_t i = 0; i < activeSampleTracks; i++)
-                {
-                    mtProject.values.trackMute[i] = 0;
-                }
-            }
-            else
-            {
-                for (uint8_t i = 0; i < activeSampleTracks; i++)
-                {
-                    mtProject.values.trackMute[i] = 1;
-                }
-                mtProject.values.trackMute[n] = 0;
-                MP->soloTrack = n;
-            }
-        }
+            engine.soloSources ^= 1u << n;
         else
         {
             mtProject.values.trackMute[n] = !mtProject.values.trackMute[n];
-            MP->soloTrack = -1;
+            newFileManager.setProjectStructChanged();
         }
-
-        for (uint8_t i = 0; i < activeSampleTracks; i++)
-        {
-            engine.muteTrack(i, mtProject.values.trackMute[i]);
-            MP->showLevelBar(i, &MP->trackLevel[i]);
-        }
+        for (int i = 0; i < 8; ++i) engine.muteTrack(i, mtProject.values.trackMute[i]);
         MP->showMixerScreen();
     }
 
@@ -1872,293 +1774,126 @@ static void functSoloMuteTrack(uint8_t n, uint8_t state)
 }
 
 // mixer delay reverb
-static void functSoloMuteDelay(uint8_t state)
+// Global output slots have the same relative order as the audio mixer's inputs.
+static unsigned sourceSoloBit(int slot)
 {
-    if (MP->displayType == cMasterParams::displayMode::masterValues)
+    if (slot == cMasterParams::sampleSlot) return audioEngine::sampleGroupSolo;
+    return 1u << (7 + slot);
+}
+
+bool cMasterParams::channelSolo(int slot) const
+{
+    if (slot < drySlot) return engine.soloSources & sourceSoloBit(slot);
+    return engine.soloOutputs & (1u << (slot - drySlot));
+}
+
+bool cMasterParams::channelMuted(int slot) const
+{
+    const auto& v = mtProject.values;
+    switch (slot)
     {
-        return;
-    }
-
-    if (state == buttonRelease)
-    {
-        MP->delayIsEdited = 0;
-        if (MP->ignoreMuteReleaseDelay)
-        {
-            MP->ignoreMuteReleaseDelay = false;
-            return;
-        }
-
-        if (MP->isSolo)
-        {
-            if (MP->soloTrack == cMasterParams::delayIsSolo)
-            {
-                MP->soloTrack = -1;
-
-                mtProject.values.delayMute = 0;
-                mtProject.values.dryMixMute = 0;
-                mtProject.values.reverbMute = 0;
-                mtProject.values.lineInMute = 0;
-            }
-            else
-            {
-                mtProject.values.delayMute = 0;
-                mtProject.values.dryMixMute = 1;
-                mtProject.values.reverbMute = 1;
-                mtProject.values.lineInMute = 1;
-                MP->soloTrack = cMasterParams::delayIsSolo;
-            }
-        }
-        else
-        {
-            mtProject.values.delayMute = !mtProject.values.delayMute;
-            MP->soloTrack = -1;
-        }
-
-        MP->showLevelBar(cMasterParams::delayVolumeScreenPosition, &MP->delayLevel[0]);
-        MP->showLevelBar(cMasterParams::delayVolumeScreenPosition + 4, &MP->delayLevel[1]);
-        engine.refreshTrackVolume();
-        engine.refreshDelayVolume();
-        engine.refreshReverbVolume();
-        engine.refreshLineInStreamVolume();
-        engine.refreshLineInStreamReverbSend();
-        engine.refreshLineInStreamDelaySend();
-        MP->showMixerDelayReverbScreen();
-    }
-
-    if (state == buttonPress)
-    {
-        MP->delayIsEdited = true;
+        case sampleSlot: return v.dryMixMute;
+        case drySlot: return v.busMuteBits() & 8;
+        case delaySlot: return v.delayMute;
+        case reverbSlot: return v.reverbMute;
+        case lineInSlot: return v.lineInMute;
+        default: return v.busMuteBits() & (1u << (slot - 1));
     }
 }
 
-static void functSoloMuteReverb(uint8_t state)
+bool cMasterParams::channelSilent(int slot) const
 {
-    if (MP->displayType == cMasterParams::displayMode::masterValues)
+    if (channelMuted(slot)) return true;
+    if (slot >= drySlot) return engine.outputExcluded(slot - drySlot);
+    if (slot == sampleSlot)
+        return engine.soloSources && !(engine.soloSources & (0xffu | audioEngine::sampleGroupSolo));
+    return engine.sourceExcluded(7 + slot);
+}
+
+void cMasterParams::toggleMixerChannel(int slot)
+{
+    auto& v = mtProject.values;
+    if (isSolo)
     {
-        return;
+        if (slot < drySlot) engine.soloSources ^= sourceSoloBit(slot);
+        else engine.soloOutputs ^= 1u << (slot - drySlot);
     }
-
-    if (state == buttonRelease)
+    else
     {
-        MP->reverbIsEdited = 0;
-        if (MP->ignoreMuteReleaseReverb)
+        switch (slot)
         {
-            MP->ignoreMuteReleaseReverb = false;
-            return;
+            case sampleSlot: v.dryMixMute = !v.dryMixMute; break;
+            case delaySlot: v.delayMute = !v.delayMute; break;
+            case reverbSlot: v.reverbMute = !v.reverbMute; break;
+            case lineInSlot: v.lineInMute = !v.lineInMute; break;
+            default:
+                const int bit = slot == drySlot ? 3 : slot - 1;
+                v.setBusSettings(v.busVolume(), v.busMuteBits() ^ (1u << bit));
         }
-
-        if (MP->isSolo)
-        {
-            if (MP->soloTrack == cMasterParams::reverbIsSolo)
-            {
-                MP->soloTrack = -1;
-
-                mtProject.values.delayMute = 0;
-                mtProject.values.dryMixMute = 0;
-                mtProject.values.reverbMute = 0;
-                mtProject.values.lineInMute = 0;
-            }
-            else
-            {
-                mtProject.values.delayMute = 1;
-                mtProject.values.dryMixMute = 1;
-                mtProject.values.reverbMute = 0;
-                mtProject.values.lineInMute = 1;
-                MP->soloTrack = cMasterParams::reverbIsSolo;
-            }
-        }
-        else
-        {
-            mtProject.values.reverbMute = !mtProject.values.reverbMute;
-            MP->soloTrack = -1;
-        }
-
-        MP->showLevelBar(cMasterParams::reverbVolumeScreenPosition, &MP->reverbLevel[0]);
-        MP->showLevelBar(cMasterParams::reverbVolumeScreenPosition + 4, &MP->reverbLevel[1]);
-        engine.refreshTrackVolume();
-        engine.refreshDelayVolume();
-        engine.refreshReverbVolume();
-        engine.refreshLineInStreamVolume();
-        engine.refreshLineInStreamReverbSend();
-        engine.refreshLineInStreamDelaySend();
-        MP->showMixerDelayReverbScreen();
+        newFileManager.setProjectStructChanged();
     }
+    for (int i = 0; i < 8; ++i) engine.muteTrack(i, v.trackMute[i]);
+    engine.refreshDelayVolume();
+    engine.refreshReverbVolume();
+    engine.refreshLineInStreamVolume();
+    engine.refreshLineInStreamDelaySend();
+    engine.refreshLineInStreamReverbSend();
+}
 
+static void functBusButton(uint8_t slot, uint8_t state)
+{
+    if (slot >= MP->globalSlotCount) return;
     if (state == buttonPress)
     {
-        MP->reverbIsEdited = true;
+        MP->trackIsEdited[slot] = true;
+        MP->ignoreMuteRelease[slot] = false;
+    }
+    else if (state == buttonRelease && MP->trackIsEdited[slot])
+    {
+        MP->trackIsEdited[slot] = false;
+        if (!MP->ignoreMuteRelease[slot]) MP->toggleMixerChannel(slot);
+        MP->showMixerDelayReverbScreen();
     }
 }
 
-static void functSoloMuteDryMix(uint8_t state)
+static void editBusLevels(int delta, bool reset)
 {
-    if (MP->displayType == cMasterParams::displayMode::masterValues)
+    for (int slot = 0; slot < MP->globalSlotCount; ++slot)
     {
-        return;
-    }
-
-    if (state == buttonRelease)
-    {
-        MP->dryMixIsEdited = false;
-        if (MP->ignoreMuteReleaseDryMix)
+        if (!MP->trackIsEdited[slot]) continue;
+        MP->ignoreMuteRelease[slot] = true;
+        switch (slot)
         {
-            MP->ignoreMuteReleaseDryMix = false;
-            return;
-        }
-
-        if (MP->isSolo)
-        {
-            if (MP->soloTrack == cMasterParams::dryMixIsSolo)
+            case cMasterParams::sampleSlot:
             {
-                MP->soloTrack = -1;
-
-                mtProject.values.delayMute = 0;
-                mtProject.values.dryMixMute = 0;
-                mtProject.values.reverbMute = 0;
-                mtProject.values.lineInMute = 0;
+                auto& level = mtProject.values.dryMixVolume;
+                level = reset ? DEFAULT_DRY_MIX_VOLUME : clamp<int>(level + delta, 0, 100);
+                engine.refreshTrackVolume();
+                newFileManager.setProjectStructChanged();
+                MP->showSampleVolumeBar();
+                break;
             }
-            else
-            {
-                mtProject.values.delayMute = 1;
-                mtProject.values.dryMixMute = 0;
-                mtProject.values.reverbMute = 1;
-                mtProject.values.lineInMute = 1;
-                MP->soloTrack = cMasterParams::dryMixIsSolo;
-            }
-        }
-        else
-        {
-            mtProject.values.dryMixMute = !mtProject.values.dryMixMute;
-            MP->soloTrack = -1;
-        }
-
-        MP->showLevelBar(cMasterParams::dryMixVolumeScreenPosition, &MP->dryMixLevel[0]);
-        MP->showLevelBar(cMasterParams::dryMixVolumeScreenPosition + 4, &MP->dryMixLevel[1]);
-        engine.refreshTrackVolume();
-        engine.refreshDelayVolume();
-        engine.refreshReverbVolume();
-        engine.refreshLineInStreamVolume();
-        MP->showMixerDelayReverbScreen();
-    }
-
-    if (state == buttonPress)
-    {
-        MP->dryMixIsEdited = true;
-    }
-}
+            case cMasterParams::drySlot:
+                if (reset) MP->setDefaultDryMixVolume(); else MP->changeDryMixVolume(delta);
+                break;
+            case cMasterParams::delaySlot:
+                if (reset) MP->setDefaultDelayVolume(); else MP->changeDelayVolume(delta);
+                break;
+            case cMasterParams::reverbSlot:
+                if (reset) MP->setDefaultReverbVolume(); else MP->changeReverbVolume(delta);
+                break;
+            case cMasterParams::lineInSlot:
+                if (reset) MP->setDefaultLineInVolume(); else MP->changeLineInVolume(delta);
+                break;
 #ifdef FEATURE_SYNTH
-static void functSelectSynth1(uint8_t state)
-{
-    if (MP->displayType == cMasterParams::displayMode::masterValues)
-    {
-        return;
-    }
-
-    if (state == buttonPress)
-    {
-        MP->synthGainIsEdited[0] = true;
-    }
-    else if (state == buttonRelease)
-    {
-        MP->synthGainIsEdited[0] = false;
-    }
-}
-
-static void functSelectSynth2(uint8_t state)
-{
-    if (MP->displayType == cMasterParams::displayMode::masterValues)
-    {
-        return;
-    }
-
-    if (state == buttonPress)
-    {
-        MP->synthGainIsEdited[1] = true;
-    }
-    else if (state == buttonRelease)
-    {
-        MP->synthGainIsEdited[1] = false;
-    }
-}
-
-static void functSelectSynth3(uint8_t state)
-{
-    if (MP->displayType == cMasterParams::displayMode::masterValues)
-    {
-        return;
-    }
-
-    if (state == buttonPress)
-    {
-        MP->synthGainIsEdited[2] = true;
-    }
-    else if (state == buttonRelease)
-    {
-        MP->synthGainIsEdited[2] = false;
-    }
-}
+            default:
+                if (reset) MP->setDefaultSynthGain(slot - MP->firstSynthSlot);
+                else MP->changeSynthGain(slot - MP->firstSynthSlot, delta);
 #endif
-
-static void functSoloMuteLineIn(uint8_t state)
-{
-    if (MP->displayType == cMasterParams::displayMode::masterValues)
-    {
-        return;
-    }
-
-    if (state == buttonRelease)
-    {
-        MP->lineInIsEdited = false;
-        if (MP->ignoreMuteReleaseLineIn)
-        {
-            MP->ignoreMuteReleaseLineIn = false;
-            return;
         }
-
-        if (MP->isSolo)
-        {
-            if (MP->soloTrack == cMasterParams::lineInIsSolo)
-            {
-                MP->soloTrack = -1;
-
-                mtProject.values.delayMute = 0;
-                mtProject.values.dryMixMute = 0;
-                mtProject.values.reverbMute = 0;
-                mtProject.values.lineInMute = 0;
-            }
-            else
-            {
-                mtProject.values.delayMute = 1;
-                mtProject.values.dryMixMute = 1;
-                mtProject.values.reverbMute = 1;
-                mtProject.values.lineInMute = 0;
-                MP->soloTrack = cMasterParams::lineInIsSolo;
-            }
-        }
-        else
-        {
-            mtProject.values.lineInMute = !mtProject.values.lineInMute;
-            MP->soloTrack = -1;
-        }
-
-        MP->showLevelBar(cMasterParams::lineInVolumeScreenPosition, &MP->lineInLevel[0]);
-        MP->showLevelBar(cMasterParams::lineInVolumeScreenPosition + 4, &MP->lineInLevel[1]);
-        engine.refreshTrackVolume();
-        engine.refreshDelayVolume();
-        engine.refreshReverbVolume();
-        engine.refreshLineInStreamVolume();
-        engine.refreshLineInStreamDelaySend();
-        engine.refreshLineInStreamReverbSend();
-        MP->showMixerDelayReverbScreen();
-    }
-
-    if (state == buttonPress)
-    {
-        MP->lineInIsEdited = true;
     }
 }
 
-// funkcja podpieta do shifta - zamienia mute na solo
 static void functSoloMuteDelayReverb(uint8_t state)
 {
     if (MP->displayType == cMasterParams::displayMode::masterValues)
@@ -2735,13 +2470,8 @@ void cMasterParams::changeDelayVolume(int16_t val)
 }
 void cMasterParams::changeDryMixVolume(int16_t val)
 {
-    if (mtProject.values.dryMixVolume + val > DRY_MIX_VOLUME_MAX)
-        mtProject.values.dryMixVolume = DRY_MIX_VOLUME_MAX;
-    else if (mtProject.values.dryMixVolume + val < DRY_MIX_VOLUME_MIN)
-        mtProject.values.dryMixVolume = DRY_MIX_VOLUME_MIN;
-    else
-        mtProject.values.dryMixVolume += val;
-
+    auto& v = mtProject.values;
+    v.setBusSettings(clamp<int>(v.busVolume() + val, 0, 100), v.busMuteBits());
     newFileManager.setProjectStructChanged();
     showDryMixVolumeBar();
     engine.refreshTrackVolume();
@@ -2833,7 +2563,7 @@ void cMasterParams::setDefaultDelayVolume()
 }
 void cMasterParams::setDefaultDryMixVolume()
 {
-    mtProject.values.dryMixVolume = DEFAULT_DRY_MIX_VOLUME;
+    mtProject.values.setBusSettings(DEFAULT_DRY_MIX_VOLUME, mtProject.values.busMuteBits());
     newFileManager.setProjectStructChanged();
     showDryMixVolumeBar();
     engine.refreshTrackVolume();
@@ -2961,7 +2691,7 @@ void cMasterParams::lightUpPadBoard()
     if (isBeatSlice)
     {
         for (uint8_t pad = 0;
-             pad < mtProject.instrument[mtProject.values.lastUsedInstrument].sliceNumber;
+             pad < interfacePadsCount && pad < mtProject.instrument[mtProject.values.lastUsedInstrument].sliceNumber;
              pad++)
         {
             padsBacklight.setBackLayer(1, mtConfig.values.padsLightBack, pad);
@@ -3115,6 +2845,13 @@ uint8_t* const indexedMixerValues[12] = {
 
 void changeMixerOnMidiCC(uint8_t cc_idx, uint8_t cc_value)
 {
+    // Jack/USB CC input and channel filters have already run. UI polls levels.
+    if (cc_idx >= 33 && cc_idx <= 40)
+    {
+        if (cc_idx - 33 < getProjectActiveMidiTracks() && trkrLive::setLevel(cc_idx - 33, cc_value))
+            newFileManager.setProjectStructChanged();
+        return;
+    }
     constexpr uint8_t MIXER_CC_RANGE_MIN = 71;
     constexpr uint8_t MIXER_CC_RANGE_MAX = 82;
 
@@ -3130,7 +2867,9 @@ void changeMixerOnMidiCC(uint8_t cc_idx, uint8_t cc_value)
         return;
     }
 
-    *(indexedMixerValues[ccToIdx]) = ((uint16_t)(cc_value * 100)) / 127;
+    uint8_t level = (cc_value * 100) / 127;
+    if (ccToIdx == 10) mtProject.values.setBusSettings(level, mtProject.values.busMuteBits());
+    else *indexedMixerValues[ccToIdx] = level;
 
     if ((ccToIdx < 8) || (ccToIdx == 10))
         engine.refreshTrackVolume();

@@ -2,6 +2,7 @@
 
 #include "Platform.h"
 #include "mtSequencer.h"
+#include "songLoop.h"
 #include "string.h"
 
 static const uint16_t framesPlaces[3][4] = {
@@ -67,15 +68,11 @@ void cSongEditor::initDisplayControls()
     for (uint8_t i = 0; i < 8; i++)
     {
         prop2.style = controlStyleCenterX | controlStyleCenterY | controlStyleFont3 |
-                      ((display.getTheme().patternEditorBottomButtonsLines && (i >= 2 && i <= 5)
+                      ((display.getTheme().patternEditorBottomButtonsLines && (i >= 2 && i <= 6)
                           ? controlStyleSpecialFx
                           : 0));
 
         prop2.x = (800 / 8) * i + (800 / 16);
-        if (i == 5)
-        {
-            prop2.x = (800 / 8) * i + (800 / 8);
-        }
 
         label[i] = display.createControl<cLabel>(&prop2);
     }
@@ -155,8 +152,9 @@ void cSongEditor::showDefaultScreen()
     display.setControlData(label[2], &labelDataRed);
     display.setControlData(label[3], &labelDataRed);
     display.setControlData(label[4], &labelDataRed);
-    display.setControlData(label[5], &doubleArrowRed);
-    display.setAddControlStyle(label[5], controlStyleShowBitmap);
+    display.setControlData(label[5], &labelDataRed);
+    display.setControlData(label[6], &labelDataRed);
+    display.setRemoveControlStyle(label[5], controlStyleShowBitmap);
 
     playButtonsState = 0;
 
@@ -185,7 +183,7 @@ void cSongEditor::showDefaultScreen()
     display.setControlText(label[5], "Pattern");
     display.setControlText2(label[5], "");
 
-    display.setControlText(label[6], "");
+    display.setControlText(label[6], "Repeat");
     display.setControlText2(label[6], "");
 
     display.setControlText(label[7], "Tempo");
@@ -237,6 +235,31 @@ void cSongEditor::refreshSongPlayerSelectedSlot()
 void cSongEditor::refreshButtonsLabels()
 {
     Sequencer::enSeqState seqState = sequencer.getSeqState();
+    // Song Loop: the left softkey reads Play Selection or Continue Song
+    static uint8_t songloopShown = 0;
+    const uint8_t songloopWanted =
+      songloop::leftLabel(sequencer.isStop(), sequencer.isSongMode(), songloop::listLength() >= 2);
+    if (songloopWanted != songloopShown)
+    {
+        songloopShown = songloopWanted;
+        playButtonsState = 0xFF; // CE draws its labels again, then this one on top
+    }
+    const uint8_t songloopStateBefore = playButtonsState;
+    struct SongloopLabel
+    {
+        cSongEditor* editor;
+        uint8_t wanted;
+        uint8_t stateBefore;
+        ~SongloopLabel()
+        {
+            if (wanted != 0 && editor->playButtonsState != stateBefore)
+            {
+                display.setControlText(editor->label[0], wanted == 1 ? "Play" : "Continue");
+                display.setControlText2(editor->label[0], wanted == 1 ? "Selection" : "Song");
+                display.refreshControl(editor->label[0]);
+            }
+        }
+    } songloopLabel{ this, songloopWanted, songloopStateBefore };
     if (seqState == Sequencer::SEQ_STATE_STOP)
     {
         if (buttons->isButtonPressed(interfaceButtonShift) && selectedPlace <= 0 &&
@@ -414,6 +437,12 @@ void cSongEditor::showIcon(icon_t iconType, uint8_t position)
     patternsList.icon.useSpecialIcons = 1;
     patternsList.icon.iconPositionInList = position;
     patternsList.icon.iconNum = displayPlayIcon + iconType;
+    // Song Loop: LP or Q>, not CE's play or loop icon, while a block is set
+    if (songloop::active())
+    {
+        patternsList.icon.iconNum =
+          songloop::looping(position) ? songloop::kListIcon : songloop::kArmedListIcon;
+    }
 
     // display.setControlValue(songPlayerControl, selectedPattern);
     display.refreshControl(songPlayerControl);

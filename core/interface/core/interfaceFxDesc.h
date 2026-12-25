@@ -11,6 +11,7 @@ constexpr const char* const fxHintKeys[FX_COUNT] = {
     "MICROTUNING",       // FX_TYPE_MICROTUNING
     "GLIDE",             // FX_TYPE_GLIDE
     "TEMPO",             // FX_TYPE_TEMPO
+    "PNEM_TEMPO_MULT",   // PNEM: X - Tempo multiplier (text below if the SD file lacks it)
     "SWING",             // FX_TYPE_SWING
     "MICROMOVE",         // FX_TYPE_MICROMOVE
     "GATE_LENGTH",       // FX_TYPE_GATE_LENGTH
@@ -49,7 +50,20 @@ constexpr const char* const fxHintKeys[FX_COUNT] = {
     "SEND_CC_E",         // FX_TYPE_SEND_CC_E
     "SEND_CC_F",         // FX_TYPE_SEND_CC_F
     "MIDI_CHORD",        // FX_TYPE_MIDI_CHORD
+#ifdef FEATURE_SYNTH
+    "SYNTH_GAIN",
+#endif
     "BREAK_PATTERN",     // FX_TYPE_BREAK_PATTERN
 };
+
+// PNEM: the hint for X - Tempo multiplier, used when /System/Text/fx_hints.txt has no
+// section "PNEM_TEMPO_MULT" (the official CE SD content has none)
+constexpr const char pnemTempoMultHint[] =
+  "Destination: Pattern"
+  "\n\n"
+  "Plays the pattern from this step on at a multiple of the tempo, until the next X, the next "
+  "pattern or stop. MIDI clock out stays at the project tempo."
+  "\n\n"
+  "1/8, 1/4, 1/2, 1, 2, 4 or 8.";
 
 #endif /* INTERFACE_INTERFACEFXDESC_H_ */

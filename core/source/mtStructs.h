@@ -4,6 +4,7 @@
 #include "config.h"
 #include "mtEnvelopeGenerator.h"
 #include <stdint.h>
+#include <stddef.h>
 
 //=====================================================================
 //=====================================================================
@@ -126,8 +127,13 @@ const uint8_t PATTERN_INDEX_MIN = 1;
 const uint8_t PATTERN_INDEX_MAX = 255;
 
 const uint8_t FX_MAX = 49;
-const uint8_t FX_COUNT = 46;
-const uint8_t FX_COUNT_HIDDEN_FXes = 1; // ile fxów na końcu listy jest ukrytych
+const uint8_t FX_COUNT_PNEM = 1;
+#ifdef FEATURE_SYNTH
+const uint8_t FX_COUNT = 48;
+#else
+const uint8_t FX_COUNT = 47;
+#endif
+const uint8_t FX_COUNT_HIDDEN_FXes = 1; // ile fx처w na ko흦cu listy jest ukrytych
 
 const uint8_t FX_VALUE_MAX = 127;
 
@@ -392,7 +398,7 @@ enum instrumentPlayMode
     playModePingpong,
     playModeSlice,
     playModeBeatSlice,
-    playModeWavetable, // tylko na uzytek interface - sample type obsługuje to w silniku
+    playModeWavetable, // tylko na uzytek interface - sample type obs흢uguje to w silniku
     playModeGranular,
     playModeCount
 };
@@ -599,12 +605,41 @@ enum SaturationType
 struct strInstrument
 {
     uint8_t isActive;
+    // Former alignment padding: tagged root-key metadata, serialized with the instrument.
+    // No member initializer: legacy instruments and startup initialization stay unchanged.
+    uint8_t rootKeyTag[3];
+
+    void useC3SampleRoot() { rootKeyTag[0] = 0x4a; rootKeyTag[1] = 0x48; rootKeyTag[2] = 36; }
+    // Same three serialized bytes. 37 and 38 remember the original root when tuning is disabled.
+    bool cycleTuned() const {
+        return rootKeyTag[0] == 0x4a && rootKeyTag[1] == 0x48 &&
+               (rootKeyTag[2] == 37 || rootKeyTag[2] == 38);
+    }
+    bool cycleLoop() const {
+        return playMode == playModeLoopForward || playMode == playModeLoopBackward || playMode == playModePingpong;
+    }
+    void setCycleTuned(bool enabled) {
+        if (cycleTuned() == enabled) return;
+        if (enabled) {
+            const bool c3 = rootKeyTag[0] == 0x4a && rootKeyTag[1] == 0x48 && rootKeyTag[2] == 36;
+            useC3SampleRoot();
+            rootKeyTag[2] = c3 ? 37 : 38;
+        } else if (rootKeyTag[2] == 37) useC3SampleRoot();
+        else rootKeyTag[0] = rootKeyTag[1] = rootKeyTag[2] = 0;
+    }
+    int sampleRootOffset() const {
+        if (playMode == playModeBeatSlice || playMode == playModeWavetable) return 0;
+        return rootKeyTag[0] == 0x4a && rootKeyTag[1] == 0x48 &&
+               (rootKeyTag[2] == 36 || rootKeyTag[2] == 37) ? 24 : 0;
+    }
 
     struct strSampleBankSlot
     {
         uint8_t type; //;
         char file_name[32];
-
+        // Former alignment bytes. Old projects retain integer positions.
+        uint8_t morphTag[2];
+        uint8_t morphPercent;
         int16_t* address;
         uint32_t length; // = 0;
 
@@ -620,12 +655,33 @@ struct strInstrument
     void setStreamPreferred(bool streamed) { name[3] = streamed ? kStreamPrefMagic : 0; }
 
     uint8_t playMode;
+    uint8_t xfadeMarkerA; // Former padding; keep the Trkr root tag independent.
     uint16_t startPoint;
     uint16_t loopPoint1;
     uint16_t loopPoint2;
     uint16_t endPoint;
+    uint16_t loopCrossfade;
 
     uint32_t wavetableCurrentWindow;
+    bool linearWT() const {
+        return playMode == playModeWavetable && sample.morphTag[0]==0x4d &&
+               sample.morphTag[1]==0x92 && sample.morphPercent<100;
+    }
+    void setLinearWT(bool on, unsigned frac = 0) {
+        sample.morphTag[0] = on ? 0x4d : 0;
+        sample.morphTag[1] = on ? 0x92 : 0;
+        sample.morphPercent = on && frac<100 ? frac : 0;
+    }
+    float wtLast() const {
+        return sample.wavetableWindowNumber ? float(sample.wavetableWindowNumber-1) : 0.f;
+    }
+    float wtClamp(float pos) const {
+        return !(pos > 0.f) ? 0.f : pos > wtLast() ? wtLast() : pos;
+    }
+    float wtBase() const {
+        return linearWT() ? wtClamp(float(wavetableCurrentWindow)+sample.morphPercent*.01f)
+                          : float(wavetableCurrentWindow);
+    }
     //    uint16_t wavetableSync;
     //    uint16_t wavetablePWM;
     //    uint16_t wavetableFlip;
@@ -652,6 +708,7 @@ struct strInstrument
     int8_t fineTune;
 
     uint8_t volume;
+    uint8_t xfadeMarkerB;
 
     uint16_t glide;
     int16_t panning; // = 50;
@@ -730,19 +787,59 @@ struct strInstrument
             envelope[automationDestToEnvSlot(destIdx)].enable = enabled ? 1 : 0;
         }
     }
+    // PNEM: Loop crossfade for Forward Loop and Backward Loop, 0..kLoopCrossfadeMaxMs ms
+    // (0: CE's hard jump at the loop's seam).
+    static constexpr uint16_t kLoopCrossfadeMaxMs = 10000;
+    static constexpr uint8_t kLoopCrossfadeTag0 = 'X';
+    static constexpr uint8_t kLoopCrossfadeTag1 = 'F';
+
+    uint16_t loopCrossfadeMs() const
+    {
+        if (xfadeMarkerA != kLoopCrossfadeTag0 || xfadeMarkerB != kLoopCrossfadeTag1 ||
+            loopCrossfade > kLoopCrossfadeMaxMs)
+        {
+            return 0;
+        }
+        return loopCrossfade;
+    }
+
+    void setLoopCrossfadeMs(uint16_t ms)
+    {
+        xfadeMarkerA = kLoopCrossfadeTag0;
+        xfadeMarkerB = kLoopCrossfadeTag1;
+        loopCrossfade = ms > kLoopCrossfadeMaxMs ? kLoopCrossfadeMaxMs : ms;
+    }
+
+    // The crossfade in sample frames, in the time the Sample Playback screen shows the points in
+    // (cSamplePlayback::samplePosToTime).
+    uint32_t loopCrossfadeFrames() const
+    {
+        const int32_t divisor = 1 + tuneResample / (-12);
+        return (uint32_t)loopCrossfadeMs() * 441u / 10u / (uint32_t)(divisor > 0 ? divisor : 1);
+    }
+
 };
+static_assert(offsetof(strInstrument::strSampleBankSlot, address)==36 &&
+              offsetof(strInstrument::strSampleBankSlot, morphTag)==33);
+static_assert(offsetof(strInstrument, rootKeyTag) == 1 && offsetof(strInstrument, sample) == 4 &&
+              offsetof(strInstrument, xfadeMarkerA) == 61 && offsetof(strInstrument, startPoint) == 62 &&
+              offsetof(strInstrument, loopCrossfade) == 70 && offsetof(strInstrument, wavetableCurrentWindow) == 72 &&
+              offsetof(strInstrument, xfadeMarkerB)+1 == offsetof(strInstrument, glide));
 static_assert(sizeof(strInstrument) == 372, "strInstrument size must remain 372 bytes");
 
 //----------------------------------------------------------------------------------
 const strInstrument defaultInstrumentParams = {
     .isActive = 0,
-    .sample = { 0, {}, nullptr, 0, 2048, 0 },
+    .rootKeyTag = {},
+    .sample = { 0, {}, {}, 0, nullptr, 0, 2048, 0 },
     .name = {},
     .playMode = playModeSingleShot,
+    .xfadeMarkerA = 0,
     .startPoint = 0,
     .loopPoint1 = 1,
     .loopPoint2 = MAX_16BIT - 1,
     .endPoint = MAX_16BIT,
+    .loopCrossfade = 0,
     .wavetableCurrentWindow = 0,
     .envelope = { { 1.0, 0, 10, 0, 0, 1.0, 1000, 0, 1 },
                   { 1.0, 0, 3000, 0, 0, 1.0, 1000, 0, 0 },
@@ -763,6 +860,7 @@ const strInstrument defaultInstrumentParams = {
     .tune = 0,
     .fineTune = 0,
     .volume = 50,
+    .xfadeMarkerB = 0,
     .glide = 0,
     .panning = 50,
     .delaySend = 0,
@@ -874,6 +972,7 @@ struct strMtValues
     uint8_t delayParams; // 7 - PINGPONG ENABLE , 6 - SYNC ENABLE, 5-0 SYNC RATE
 
     uint16_t limiterAttack = 100;
+    uint8_t pnemTransposeTag[2] = {}; // Former project padding, PNEM In scale
     float limiterRelease = 0.512;
     uint16_t limiterThreshold = 16384;
 
@@ -978,10 +1077,25 @@ struct strMtValues
 
     SynthPartSettings synthPart[kSynthInstrumentsCount];
 
+    // Bytes 0..1 of this reserved field belong to MIDI input mapping.
+    // Tagged settings preserve the size of the project on disk.
+    bool hasMixerBuses() const { return midiInstrument[0].reserved[2] == 0xB2; }
+    uint8_t busVolume() const {
+        const auto value = midiInstrument[0].reserved[3];
+        return hasMixerBuses() && value <= 100 ? value : DEFAULT_DRY_MIX_VOLUME;
+    }
+    uint8_t busMuteBits() const { return hasMixerBuses() ? midiInstrument[0].reserved[4] : 0; }
+    void setBusSettings(uint8_t volume, uint8_t mutes) {
+        auto* bytes = midiInstrument[0].reserved;
+        bytes[3] = volume;
+        bytes[4] = mutes;
+        bytes[2] = 0xB2;
+    }
     uint8_t recorderGainUsb;
     uint8_t maxTracksMode = kMaxTracksModeDefault;
     void setDefaultTrackName(int trackIdx);
 };
+static_assert(offsetof(strMtValues, pnemTransposeTag) == 18 && offsetof(strMtValues, limiterRelease) == 20);
 static_assert(sizeof(strMtValues) == 1792, "strMtValues size must remain 1792 bytes");
 
 //----------------------------------------------------------------------------------
@@ -1146,7 +1260,9 @@ struct strMtConfig
         uint8_t recThreshold;
         uint8_t noteDisplayMode;
         uint8_t confirmFileDelete;
+        uint8_t rootGuideOff; // previously tail padding
     } general;
+    static_assert(sizeof(strGeneralValues) == 20, "Keep saved general settings compatible");
 
     struct strInterfaceState
     {
@@ -1156,7 +1272,10 @@ struct strMtConfig
 
         uint8_t functionKeysBinding[8]; // mini fn buttons
 
+        uint8_t trkrViewFlags = 0; // tail padding, independent of rootGuideOff
     } interface;
+    static_assert(sizeof(strInterfaceState) == 12 && offsetof(strInterfaceState, trkrViewFlags) == 11);
+    static_assert(offsetof(strGeneralValues, rootGuideOff) == 19);
 
     struct strMetronome
     {
@@ -1189,7 +1308,7 @@ struct strMtConfig
 
     } common;
 
-    // /\ dodawac nowe wartosci do podstruktur powyżej na końcach każdej ze struktur
+    // /\ dodawac nowe wartosci do podstruktur powy탉ej na ko흦cach ka탉dej ze struktur
     // \/ jesli chcemy dodawac nowe podstruktury wymagana jest edycja mtConfig.cpp
 };
 
@@ -1344,6 +1463,16 @@ const char mtNotesTraditional[128][5] = {
     "G#8",  "A-8", "A#8",  "B-8", "C-9",  "C#9",  "D-9",  "D#9", "E-9",  "F-9", "F#9",  "G-9",  "G#9",
     "A-9",  "A#9", "B-9",  "C-10", "C#10", "D-10", "D#10", "E-10", "F-10", "F#10", "G-10"
 };
+
+// Display only: preserve stored notes, MIDI events and synth playback pitch.
+inline const char* instrumentNoteLabel(int note, bool synth)
+{
+    if (note < 0 || note > 127) return "---";
+    if (!synth) return mtNotes[note];
+    static const char lowNotes[24][5] = {"C-2", "C#-2", "D-2", "D#-2", "E-2", "F-2", "F#-2", "G-2", "G#-2", "A-2", "A#-2", "B-2", "C-1", "C#-1", "D-1", "D#-1", "E-1", "F-1", "F#-1", "G-1", "G#-1", "A-1", "A#-1", "B-1"};
+    return note >= 24 ? mtNotes[note - 24] : lowNotes[note];
+}
+
 
 const char mtVolumes[48][4] = {
     "0",  "3",   "5",   "8",   "11",  "14",  "16",  "19",  "22",  "24",  "27",  "30",

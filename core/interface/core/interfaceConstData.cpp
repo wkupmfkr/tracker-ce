@@ -7,6 +7,7 @@
 #include "interfaceFxDesc.h"
 
 #include <cstdio>
+#include <cstring>
 
 constexpr uint8_t InterfaceGlobals::fxIDs[FX_COUNT];
 constexpr char InterfaceGlobals::rndFxName[FX_NAME_SIZE + 4];
@@ -58,6 +59,13 @@ char* InterfaceGlobals::fxDescPtr(int16_t id)
         {
             SdTextFile::readSection(fs, path.c_str(), baseKey, s_fxHintBuf, sizeof(s_fxHintBuf));
         }
+    }
+
+    // PNEM: this fork's FX have their hint built in, for an SD card with CE's own text files
+    if (s_fxHintBuf[0] == '\0' && strcmp(fxHintKeys[id], "PNEM_TEMPO_MULT") == 0)
+    {
+        strncpy(s_fxHintBuf, pnemTempoMultHint, sizeof(s_fxHintBuf) - 1);
+        s_fxHintBuf[sizeof(s_fxHintBuf) - 1] = '\0';
     }
 
     s_lastLoadedFxId = id;

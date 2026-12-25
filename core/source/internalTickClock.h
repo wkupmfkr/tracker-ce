@@ -39,6 +39,45 @@ class InternalTickClock
         }
     }
 
+    // PNEM: X FX: as above, with the period divided by the tempo multiplier x8 / 8 (x8 = 1..64),
+    // read again after each tick, so a change takes effect from the next tick on; onTick also
+    // gets the x8 the tick ran at
+    template<typename StockPeriodFn, typename TickFn, typename X8Fn>
+    inline __attribute__((always_inline)) void advance(float intervalSeconds,
+                                                       float tempo,
+                                                       float swingFactor,
+                                                       StockPeriodFn&& stockPeriodUs,
+                                                       TickFn&& onTick,
+                                                       X8Fn&& x8Now)
+    {
+        const int64_t block = blockFixed(intervalSeconds);
+        const int64_t base = periodFixed(tempo, swingFactor, stockPeriodUs);
+        uint8_t x8 = x8Now();
+        int64_t period = multiplied(base, x8);
+
+        accumulator += block;
+        while (accumulator >= period)
+        {
+            accumulator -= period;
+            const int64_t offset = block - accumulator;
+            onTick(offset > 0 ? static_cast<uint32_t>((offset + kHalf) >> kFracBits) : 0U, x8);
+            const uint8_t now = x8Now();
+            if (now != x8)
+            {
+                x8 = now;
+                period = multiplied(base, x8);
+            }
+        }
+    }
+
+    static int64_t multiplied(int64_t period, uint8_t x8)
+    {
+        if (period == kNever || x8 == 0 || x8 == 8)
+            return period;
+        const int64_t p = period * 8 / x8;
+        return p < 1 ? 1 : p;
+    }
+
     int64_t accumulatorFixed() const { return accumulator; }
 
     // period in us -> units of 2^-26 us. Non-positive or non-finite periods never tick.

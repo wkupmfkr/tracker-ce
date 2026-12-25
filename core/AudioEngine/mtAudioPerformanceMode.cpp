@@ -409,7 +409,7 @@ void playerEngine::changeWavetableWindowPerformanceMode(int16_t value)
                                   // sie wczesniej z funkcji
     }
 
-    uint32_t wavetableWindow;
+    float wavetableWindow;
 
     if (trackControlParameter[(int)controlType::sequencerMode]
                              [(int)parameterList::wavetablePosition] ||
@@ -417,7 +417,7 @@ void playerEngine::changeWavetableWindowPerformanceMode(int16_t value)
                              [(int)parameterList::wavetablePosition])
         wavetableWindow = currentSeqModValues.wavetablePosition;
     else
-        wavetableWindow = mtProject.instrument[currentInstrument_idx].wavetableCurrentWindow;
+        wavetableWindow = mtProject.instrument[currentInstrument_idx].wtBase();
 
     int32_t valueMap =
       mapClamped<int>(value,
@@ -426,7 +426,10 @@ void playerEngine::changeWavetableWindowPerformanceMode(int16_t value)
                       -mtProject.instrument[currentInstrument_idx].sample.wavetableWindowNumber,
                       mtProject.instrument[currentInstrument_idx].sample.wavetableWindowNumber);
 
-    if (wavetableWindow + valueMap >=
+    const auto& wt42 = mtProject.instrument[currentInstrument_idx];
+    if (wt42.linearWT())
+        currentPerformanceValues.wavetablePosition = wt42.wtClamp(wavetableWindow + wt42.wtLast() * (value * .01f));
+    else if (uint32_t(wavetableWindow) + valueMap >=
         mtProject.instrument[currentInstrument_idx].sample.wavetableWindowNumber)
         currentPerformanceValues.wavetablePosition =
           mtProject.instrument[currentInstrument_idx].sample.wavetableWindowNumber - 1;
@@ -1004,7 +1007,7 @@ void playerEngine ::endEndPointPerformanceMode()
 }
 void playerEngine::endWavetableWindowPerformanceMode()
 {
-    uint32_t wavetableWindow;
+    float wavetableWindow;
 
     for (int channel = 0; channel < (int)playMemPtr.size(); channel++)
     {
@@ -1026,7 +1029,7 @@ void playerEngine::endWavetableWindowPerformanceMode()
     }
     else
     {
-        wavetableWindow = mtProject.instrument[currentInstrument_idx].wavetableCurrentWindow;
+        wavetableWindow = mtProject.instrument[currentInstrument_idx].wtBase();
         for (int channel = 0; channel < (int)playMemPtr.size(); channel++)
         {
             playMemPtr[channel]->clearWavetableWindowForceFlag();

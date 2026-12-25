@@ -77,7 +77,7 @@ void cWtProgress::update()
 
         float lengthOfWindow =
           wt_data->positionMax == 0 ? 0 : (width / (float)wt_data->positionMax);
-        uint32_t bar_start = (wt_data->position * lengthOfWindow + 0.5f); /* 0.5f for rounding*/
+        uint32_t bar_start = (wt_data->position * .01f * lengthOfWindow + 0.5f); /* 0.5f for rounding*/
 
         if (lengthOfWindow < 1)
         {

@@ -16,6 +16,7 @@
 #include "util_string.h"
 
 #include <cr_section_macros.h>
+#include "waveformGrid.h"
 
 extern uint8_t externalRamScratchBuff[];
 
@@ -71,6 +72,9 @@ static void functPlayAction();
 static void functEnter();
 static void functRename();
 static void functDeleteUnused();
+static void functMore();
+static void functSaveInstrument();
+static void functBuildKit();
 static void functShift(uint8_t state);
 
 static void functInstrumentAdd();
@@ -91,6 +95,8 @@ static void functImportPreview(uint8_t state);
 static void functImportStart();
 static void functImportEnd();
 static void functImportEncoder(int16_t value);
+static void functImportZoom();
+static void functImportGrid();
 
 static void functDelete(uint8_t state);
 
@@ -139,6 +145,14 @@ void cSampleImporter::update()
 
         importSampleSamplesCount = newFileManager.getImportingSamplesCount();
 
+        importSampleRate = newFileManager.getImportingSampleRate();
+        if (importZoomRedraw) {
+            importZoomRedraw = false;
+            newFileManager.clearStatus();
+            showImportZoom();
+            return;
+        }
+        zoom.zoomPosition = 0; zoom.zoomValue = 1; zoom.zoomStart = 0; zoom.zoomEnd = MAX_16BIT; zoom.zoomWidth = MAX_16BIT;
         // start ekranu importu
         calcImportFreeMem();
         calcPlayProgressValue();
@@ -204,11 +218,17 @@ void cSampleImporter::update()
             stepDelete = false;
         }
     }
+    else if (managerStatus == fmSaveInstrumentEnd || managerStatus == fmSaveInstrumentError)
+    {
+        pnemSaveStatus(managerStatus); // PNEM CE: Build kit
+    }
     else if (managerStatus >= fmError)
     {
         ip->unblockAllInputs();
-
+        const bool zoomFailed = importZoomRedraw;
+        importZoomRedraw = false;
         newFileManager.clearStatus();
+        if (zoomFailed) functImportCancel();
     }
 
     if (refreshProgressCalc && refreshPlayProgressValue > 10)
@@ -232,7 +252,8 @@ void cSampleImporter::update()
     }
     if (refreshSpectrumProgress)
     {
-        display.setControlShow(progressCursor);
+        if (playProgressInSpectrum > 599) display.setControlHide(progressCursor);
+        else display.setControlShow(progressCursor);
         display.setControlValue(progressCursor, playProgressInSpectrum);
         display.refreshControl(progressCursor);
 
@@ -341,6 +362,7 @@ void cSampleImporter::refreshExplorerList(bool preserveCursor)
 void cSampleImporter::start(uint32_t options)
 {
     moduleRefresh = 1;
+    if (!options) pnemMorePage = false;
 
     if (mtProject.values.lastUsedInstrument >= kSampleInstrumentsCount)
     {
@@ -451,7 +473,7 @@ void cSampleImporter::setDefaultScreenFunct()
     ip->setButtonObj(commonPreviewButton, functPreviewFile);      // 4
     ip->setButtonObj(interfaceButton3, buttonPress, functRename); // 2
     ip->setButtonObj(interfaceButton4, buttonPress, functInstrumentImport);
-    ip->setButtonObj(interfaceButton5, buttonPress, functDeleteUnused);
+    ip->setButtonObj(interfaceButton5, buttonPress, functMore); // PNEM CE: Delete unused is on More
     ip->setButtonObj(interfaceButton6, functSelectPreviewVolume);
     ip->setButtonObj(interfaceButton7, buttonPress, functMemoryModeOrToggle);
 
@@ -464,6 +486,15 @@ void cSampleImporter::setDefaultScreenFunct()
     ip->setButtonObj(interfaceButtonMiniMiddle, functMiniMiddle);
 
     ip->setPadsGlobal(functPads);
+
+    // PNEM CE: the second row (More): Delete unused, Save instrument
+    if (pnemMorePage)
+    {
+        ip->clearButtonsRange(interfaceButton0, interfaceButton4);
+        ip->setButtonObj(interfaceButton0, buttonPress, functDeleteUnused);
+        ip->setButtonObj(interfaceButton1, buttonPress, functSaveInstrument);
+        ip->setButtonObj(interfaceButton2, buttonPress, functBuildKit);
+    }
 }
 
 //==============================================================================================================
@@ -600,18 +631,10 @@ static void functInstrumentDelete()
 void cSampleImporter::processPoints()
 {
     points.pointsType = 0;
-
-    // if(importStartPoint >= zoom.zoomStart && importStartPoint <= zoom.zoomEnd)
-    //{
-    points.startPoint = (importStartPoint * 600) / MAX_16BIT;
-    //}
-    // else points.startPoint = -1;
-
-    // if(importEndPoint >= zoom.zoomStart && importEndPoint <= zoom.zoomEnd)
-    //{
-    points.endPoint = (importEndPoint * 600) / MAX_16BIT;
-    //}
-    // else points.endPoint = -1;
+    points.startPoint = waveformGrid::pixel(importStartPoint, zoom.zoomStart, zoom.zoomWidth);
+    points.endPoint = waveformGrid::pixel(importEndPoint, zoom.zoomStart, zoom.zoomWidth);
+    display.setControlValue(pointsControl, importGridEnabled ? waveformGrid::packed(
+        double(importSampleSamplesCount) / std::max<uint32_t>(1, importSampleRate), mtProject.values.globalTempo, zoom.zoomStart, zoom.zoomWidth) : 0);
 }
 
 static void functInstrumentImport()
@@ -692,7 +715,7 @@ void cSampleImporter::setImportFuncts()
 
     ip->setButtonObj(interfaceButtonMiniMiddle, functImportPreview);
 
-    ip->clearButton(interfaceButton3);
+    ip->setButtonObj(interfaceButton3, buttonPress, functImportZoom);
 
     // ip->clearButton(interfaceButtonPlay);
     ip->clearButton(interfaceButtonRec);
@@ -840,6 +863,7 @@ static void functImportPreview(uint8_t state)
 
 static void functImportStart()
 {
+    SI->centerImportZoom(SI->importStartPoint);
     SI->selectedImportPlace = 1;
     SI->points.selected = 1;
     SI->refreshPoints = 1;
@@ -847,6 +871,7 @@ static void functImportStart()
 
 static void functImportEnd()
 {
+    SI->centerImportZoom(SI->importEndPoint);
     SI->selectedImportPlace = 2;
     SI->points.selected = 8;
     SI->refreshPoints = 1;
@@ -859,13 +884,22 @@ static void functImportEncoder(int16_t value)
         case 0: break;
         case 1: SI->modImportStartPoint(value); break;
         case 2: SI->modImportEndPoint(value); break;
+        case 3: {
+            // Same minimum source-samples-per-pixel limit as Playback and Editor.
+            const uint32_t minResolution = SI->importSampleSamplesCount / MAX_16BIT + 1;
+            const float maxZoom = std::max(1.0f, float(SI->importSampleSamplesCount / (minResolution * 600.0)));
+            SI->zoom.zoomValue = std::clamp(SI->zoom.zoomValue * (value > 0 ? 2.0f : value < 0 ? 0.5f : 1.0f), 1.0f, maxZoom);
+            SI->zoom.zoomWidth = int(MAX_16BIT / SI->zoom.zoomValue);
+            SI->centerImportZoom(SI->zoom.zoomPosition);
+            break;
+        }
     }
 }
 
 void cSampleImporter::modImportStartPoint(int16_t value)
 {
     // obliczenie kroku przesuniecia w zaleznosci od ilosci widzianych probek na wyswietlaczu
-    uint16_t move_step = MAX_16BIT / 600;
+    uint16_t move_step = std::max(1, int(SI->zoom.zoomWidth / 600));
     value = value * move_step;
 
     if (SI->importStartPoint + value < SAMPLE_POINT_POS_MIN)
@@ -883,11 +917,12 @@ void cSampleImporter::modImportStartPoint(int16_t value)
     SI->refreshPoints = 1;
     showImportApplyButtonStyle();
     SI->showImportStartPointValue();
+    if (SI->importStartPoint < SI->zoom.zoomStart || SI->importStartPoint > SI->zoom.zoomEnd) SI->centerImportZoom(SI->importStartPoint);
 }
 
 void cSampleImporter::modImportEndPoint(int16_t value)
 {
-    uint16_t move_step = MAX_16BIT / 600;
+    uint16_t move_step = std::max(1, int(SI->zoom.zoomWidth / 600));
     value = value * move_step;
 
     if (SI->importEndPoint + value < SAMPLE_POINT_POS_MIN)
@@ -905,11 +940,13 @@ void cSampleImporter::modImportEndPoint(int16_t value)
     SI->refreshPoints = 1;
     showImportApplyButtonStyle();
     SI->showImportEndPointValue();
+    if (SI->importEndPoint < SI->zoom.zoomStart || SI->importEndPoint > SI->zoom.zoomEnd) SI->centerImportZoom(SI->importEndPoint);
 }
 
 void cSampleImporter::calcPlayProgressValue()
 {
-    float recTimeValue = importSampleSamplesCount / 44100.0;
+    float recTimeValue = importSampleSamplesCount / float(std::max<uint32_t>(1, importSampleRate));
+    if (recTimeValue <= 0) { playProgressValue = 0; playProgressInSpectrum = 0; return; }
     float actualPreviewTimeValue = playProgresValueTim / 1000.0;
     float startPointTimeValue = (recTimeValue * importPreviewStartPoint) / MAX_16BIT;
 
@@ -918,7 +955,7 @@ void cSampleImporter::calcPlayProgressValue()
 
     playProgressValue = ((startPointTimeValue + actualPreviewTimeValue) / recTimeValue) * MAX_16BIT;
 
-    playProgressInSpectrum = (600 * playProgressValue) / MAX_16BIT;
+    playProgressInSpectrum = waveformGrid::pixel(playProgressValue, zoom.zoomStart, zoom.zoomWidth);
 }
 
 void cSampleImporter::startPreviewRefresh()
@@ -1138,6 +1175,25 @@ static void functDeleteUnused()
     SI->firstLineDeleteInfoPopup = SI->firstLineDeleteUnusedPopupOptions;
     SI->setDeleteUnusedInstrumentsHandlerFunctions();
     SI->showInfoPopupDeleteInstrument();
+}
+
+// PNEM CE: More toggles between the two rows of buttons
+static void functMore()
+{
+    SI->stopPlayingAll();
+    SI->pnemMorePage = !SI->pnemMorePage;
+    SI->setDefaultScreenFunct();
+    SI->showDefaultScreen();
+}
+
+static void functSaveInstrument()
+{
+    SI->pnemSaveInstrument();
+}
+
+static void functBuildKit()
+{
+    SI->pnemBuildKit();
 }
 
 static void functAutoNameRename()
@@ -1453,7 +1509,7 @@ uint8_t cSampleImporter::changeFileSelection(int16_t value)
 
     refreshGuiAfterDelay();
 
-    if (SI->buttons->isButtonPressed(commonPreviewButton))
+    if (!SI->pnemMorePage && SI->buttons->isButtonPressed(commonPreviewButton))
     {
         SI->playSelectedSdFile(0, MAX_16BIT);
     }
@@ -1490,7 +1546,7 @@ uint8_t cSampleImporter::changeInstrumentSelection(int16_t value)
 
     refreshGuiAfterDelay();
 
-    if (SI->buttons->isButtonPressed(commonPreviewButton))
+    if (!SI->pnemMorePage && SI->buttons->isButtonPressed(commonPreviewButton))
     {
         SI->playSampleFromBank(INTERFACE_BUTTON_PREVIEW, buttonPress, -1);
     }
@@ -1526,6 +1582,13 @@ void cSampleImporter::refreshGuiAfterDelay()
 
 void cSampleImporter::refreshActionButtons()
 {
+    if (pnemMorePage) // PNEM CE: the second row
+    {
+        pnemRow2Colors();
+        updateMemoryButtonLabel();
+        return;
+    }
+
     showAddOrEnter(buttons->isButtonPressed(interfaceButtonShift));
 
     renameColorControl();
@@ -1871,7 +1934,7 @@ void cSampleImporter::playSampleFromBank(uint8_t pad, uint8_t state, int16_t vel
 
     uint8_t noteFromPad = mtPadBoard.getNoteFromPad(pad);
 
-    if (SI->buttons->isButtonPressed(commonPreviewButton))
+    if (!SI->pnemMorePage && SI->buttons->isButtonPressed(commonPreviewButton))
     {
 
         sequencer.handleNoteOff(Sequencer::GRID_OUTSIDE_PATTERN, noteFromPad, -1, pad);
@@ -2683,4 +2746,30 @@ static void functSelectPreviewVolume(uint8_t state)
             SI->activateLabelsBorder();
         }
     }
+}
+
+static void functImportZoom() { if (SI->buttons->isButtonPressed(interfaceButtonShift)) { functImportGrid(); return; } SI->selectedImportPlace = 3; SI->points.selected = 0; SI->refreshPoints = 1; }
+static void functImportGrid() { SI->importGridEnabled = !SI->importGridEnabled; SI->refreshPoints = 1; SI->showImportZoom(); }
+void cSampleImporter::showImportZoom() {
+    snprintf(importZoomText, sizeof(importZoomText), "x%.2f", zoom.zoomValue);
+    display.setControlText2(label[3], importZoomText);
+    display.setControlText(label[3], importGridEnabled ? "Zoom/Grid" : "Zoom");
+    display.refreshControl(label[3]); display.refreshControl(label[4]);
+}
+void cSampleImporter::centerImportZoom(int position) {
+    zoom.zoomPosition = position;
+    int start = std::clamp(position - int(zoom.zoomWidth) / 2, 0, MAX_16BIT - int(zoom.zoomWidth));
+    bool changed = start != zoom.zoomStart || start + zoom.zoomWidth != zoom.zoomEnd;
+    zoom.zoomStart = start; zoom.zoomEnd = start + zoom.zoomWidth;
+    if (changed) redrawImportWaveform();
+    showImportZoom(); refreshPoints = 1;
+}
+void cSampleImporter::redrawImportWaveform() {
+    stopPreviewRefresh();
+    stopPlaying(0, 0, 0);
+    if (newFileManager.getStatus() != fmIdle) { functImportCancel(); return; }
+    char path[PATCH_SIZE];
+    if (buildEntryPath(getSelectionStart(listFiles), path, sizeof(path)) && newFileManager.drawSampleWaveform(path, lowerData, upperData, zoom.zoomStart, zoom.zoomEnd)) {
+        importZoomRedraw = true; ip->blockAllInputs();
+    } else { functImportCancel(); }
 }

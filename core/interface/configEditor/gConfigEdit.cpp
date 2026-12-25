@@ -1,6 +1,7 @@
 #include "Platform.h"
 #include "Profiler.h"
 #include "SdPaths.h"
+#include <cstring>
 #include "SdTextFile.h"
 #include "TrackerImpl.h"
 #include "configEditor.h"
@@ -477,6 +478,13 @@ void cConfigEditor::showConfigItemDesctription(const char* text)
             std::string path = SdPaths::textDir(fs) + "/config_hints.txt";
             loaded = SdTextFile::readSection(
               fs, path.c_str(), text, s_configHintBuf, sizeof(s_configHintBuf));
+        }
+        // PNEM: this fork's items carry their text itself (a key has no spaces)
+        if (!loaded && strchr(text, ' ') != nullptr)
+        {
+            strncpy(s_configHintBuf, text, sizeof(s_configHintBuf) - 1);
+            s_configHintBuf[sizeof(s_configHintBuf) - 1] = '\0';
+            loaded = true;
         }
     }
 

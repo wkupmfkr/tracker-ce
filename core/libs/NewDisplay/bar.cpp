@@ -1,6 +1,7 @@
 #include "FT812.h"
 
 #include "barControl.h"
+#include "mtWavetableEnvelopes.h"
 #include "display.h"
 #include "displayControls.h"
 
@@ -116,6 +117,78 @@ void cBar::update()
 
             API_BLEND_FUNC(SRC_ALPHA, ONE_MINUS_SRC_ALPHA);
         }
+    }
+
+    if ((uint32_t(value) >> 16) == 0x5742 && width >= 32 && height >= 48)
+    {
+        // A conventional plot rotated 90 degrees counterclockwise. Phase moves
+        // up, level increases to the left. Only display coordinates are flipped.
+        const uint8_t wave = uint8_t(value >> 8), bend = uint8_t(value);
+        const int left = posX + 8, right = posX + width - 16;
+        const int top = posY + 18, bottom = posY + height - 20;
+        const int mid = (top + bottom) / 2;
+        const int axis = right + 10;
+        API_SAVE_CONTEXT();
+        API_COLOR(colors[3]);
+        API_LINE_WIDTH(16);
+        API_BEGIN(RECTS);
+        API_VERTEX2F(left - 5, top - 6);
+        API_VERTEX2F(right + 5, bottom + 6);
+        API_END();
+        // Use the theme foreground at low opacity: some themes have identical
+        // panel and background colors. Keep the direction cue outside the trace.
+        API_COLOR(colors[0]);
+        API_COLOR_A(52);
+        API_LINE_WIDTH(8);
+        API_BEGIN(LINES);
+        for (int i = 1; i <= 3; ++i)
+        {
+            const int yy = top + i * (bottom - top) / 4;
+            API_VERTEX2F(left, yy);
+            API_VERTEX2F(right, yy);
+        }
+        API_VERTEX2F((left + right) / 2, top);
+        API_VERTEX2F((left + right) / 2, bottom);
+        API_COLOR_A(100);
+        API_VERTEX2F(right, top);
+        API_VERTEX2F(right, bottom);
+        API_COLOR_A(185);
+        API_VERTEX2F(axis, mid + 6);
+        API_VERTEX2F(axis, mid - 6);
+        API_VERTEX2F(axis - 3, mid - 2);
+        API_VERTEX2F(axis, mid - 6);
+        API_VERTEX2F(axis + 3, mid - 2);
+        API_VERTEX2F(axis, mid - 6);
+        API_END();
+        API_COLOR_A(255);
+        API_COLOR(colors[1]);
+        API_LINE_WIDTH(18);
+        int startX = right, endX = right;
+        API_BEGIN(LINE_STRIP);
+        constexpr int last = kWtEnvLength - 1;
+        for (int i = 0; i <= last; ++i)
+        {
+            const float a = evalWavetableEnvelopeFloat(i * (1.f / last), wave, bend);
+            const int xx = right - int((right - left) * a + .5f);
+            const int yy = bottom - ((bottom - top) * i + last / 2) / last;
+            if (i == 0) startX = xx;
+            if (i == last) endX = xx;
+            API_VERTEX2F(xx, yy);
+        }
+        API_END();
+        // Solid start and hollow end remain distinguishable in monochrome.
+        API_BEGIN(FTPOINTS);
+        API_POINT_SIZE(4 * 16);
+        API_COLOR(colors[2]);
+        API_VERTEX2F(startX, bottom);
+        API_COLOR(colors[0]);
+        API_VERTEX2F(endX, top);
+        API_POINT_SIZE(2 * 16);
+        API_COLOR(colors[3]);
+        API_VERTEX2F(endX, top);
+        API_END();
+        API_RESTORE_CONTEXT();
+        return;
     }
 
     if (style & controlStyleValue_0_100 && value < 0)

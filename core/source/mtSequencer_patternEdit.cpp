@@ -1,4 +1,5 @@
 #include "core/interfaceDefs.h"
+#include "pnemTranspose.h" // PNEM: Transpose in scale
 #include "fileManager.h"
 #include "mtAudioEngine.h"
 #include "mtSequencer.h"
@@ -187,7 +188,8 @@ uint8_t Sequencer::generateRandomFx()
     uint8_t retVal;
     for (uint8_t a = 0; a < 100; a++)
     {
-        retVal = utilMathRandom::random(fx.FX_TYPE_OFF + 1, FX_COUNT - FX_COUNT_HIDDEN_FXes + 1);
+        retVal = utilMathRandom::random(fx.FX_TYPE_OFF + 1,
+                                        FX_COUNT - FX_COUNT_PNEM - FX_COUNT_HIDDEN_FXes + 1);
         if (retVal != fx.FX_TYPE_TEMPO && retVal != fx.FX_TYPE_BREAK_PATTERN // breaka nie chcemy
         )
             break;
@@ -311,7 +313,7 @@ void Sequencer::fillLinearMicromove(int16_t fillStep,
         for (uint8_t s = sel->firstStep, offset = 0; s <= sel->lastStep; s++, offset++)
         {
             strPattern::strTrack::strStep* step = &currentPattern->track[t].step[s];
-            if (isStepToFillProp(step, offset, step->micromove >= 0, fillStep, density))
+            if (isStepToFillProp(step, offset, hasMicroMove(step->micromove), fillStep, density))
             {
                 float tempFloat = fromVal;
                 if (sel->firstStep != sel->lastStep)
@@ -322,7 +324,7 @@ void Sequencer::fillLinearMicromove(int16_t fillStep,
                                                   fromVal,
                                                   toVal);
                 }
-                step->micromove = clamp<int>((int)roundf(tempFloat), 0, 100);
+                step->micromove = encodeMicroMove((int)roundf(tempFloat));
             }
         }
     }
@@ -344,9 +346,9 @@ void Sequencer::fillRandomMicromove(int16_t fillStep,
         for (uint8_t s = sel->firstStep, offset = 0; s <= sel->lastStep; s++, offset++)
         {
             strPattern::strTrack::strStep* step = &currentPattern->track[t].step[s];
-            if (isStepToFillProp(step, offset, step->micromove >= 0, fillStep, density))
+            if (isStepToFillProp(step, offset, hasMicroMove(step->micromove), fillStep, density))
             {
-                step->micromove = clamp<int>(utilMathRandom::random(fromVal, toVal + 1), 0, 100);
+                step->micromove = encodeMicroMove(utilMathRandom::random(fromVal, toVal + 1));
             }
         }
     }
@@ -556,7 +558,8 @@ bool Sequencer::duplicatePattern()
     for (int trackIdx = 0; trackIdx < kAllTracks; trackIdx++)
     {
         int trackLen = oldPatternMaxStep + 1;
-        currentPattern->track[trackIdx].length = newPatternLength;
+        if (trackIdx == 0 || !currentPattern->hasTrackLoop(trackIdx))
+            currentPattern->track[trackIdx].length = newPatternLength;
 
         for (int stepIdx = 0; stepIdx < trackLen; stepIdx++)
         {
@@ -581,7 +584,8 @@ bool Sequencer::expandPattern()
 
     for (int trackIdx = 0; trackIdx < kAllTracks; trackIdx++)
     {
-        currentPattern->track[trackIdx].length = patternLength;
+        if (trackIdx == 0 || !currentPattern->hasTrackLoop(trackIdx))
+            currentPattern->track[trackIdx].length = patternLength;
 
         for (int stepIdx = 0; stepIdx < patternLength; stepIdx += 2)
         {
@@ -623,7 +627,8 @@ bool Sequencer::shrinkPattern()
             clearStep(&currentPattern->track[trackIdx].step[s]);
         }
 
-        currentPattern->track[trackIdx].length = newPatternMaxStep;
+        if (trackIdx == 0 || !currentPattern->hasTrackLoop(trackIdx))
+            currentPattern->track[trackIdx].length = newPatternMaxStep;
     }
 
     return true;
@@ -646,6 +651,9 @@ void Sequencer::changeSelectionNote(int16_t value, bool octaveShift)
 
     if (octaveShift)
         value = value * 12;
+
+    // PNEM: Transpose in scale: notes move by steps of the project's scale (octaves stay octaves)
+    const bool pnemInScale = pnem::transpose::inScale() && value % 12 != 0;
 
     for (uint8_t t = sel->firstTrack; t <= sel->lastTrack; t++)
     {
@@ -679,7 +687,9 @@ void Sequencer::changeSelectionNote(int16_t value, bool octaveShift)
                 }
                 else
                 {
-                    step->note = clamp<int>(step->note + value, -4, STEP_NOTE_MAX);
+                    step->note = pnemInScale && step->note >= 0
+                                   ? pnem::transpose::step(step->note, value) // PNEM: in scale
+                                   : clamp<int>(step->note + value, -4, STEP_NOTE_MAX);
 
                     mtProject.values.lastUsedNote = step->note;
 
@@ -690,7 +700,8 @@ void Sequencer::changeSelectionNote(int16_t value, bool octaveShift)
             {
                 if (step->note >= 0)
                 {
-                    step->note = clamp<int>(step->note + value, 0, STEP_NOTE_MAX);
+                    step->note = pnemInScale ? pnem::transpose::step(step->note, value) // PNEM: in scale
+                                             : clamp<int>(step->note + value, 0, STEP_NOTE_MAX);
                     sometingWasChanged = true;
                 }
             }
@@ -844,14 +855,14 @@ void Sequencer::changeSelectionMicromove(int16_t value)
         {
             strPattern::strTrack::strStep* step = &currentPattern->track[t].step[s];
 
-            if (step->micromove >= 0)
+            if (hasMicroMove(step->micromove))
             {
-                step->micromove = clamp<int>(step->micromove + value, 0, 100);
+                step->micromove = encodeMicroMove(microMoveValue(step->micromove) + value);
                 somethingWasChanged = true;
             }
             else if (!isMultiSelection())
             {
-                step->micromove = clamp<int>(value > 0 ? value : 0, 0, 100);
+                step->micromove = encodeMicroMove(value);
                 somethingWasChanged = true;
             }
         }
@@ -881,7 +892,7 @@ void Sequencer::setSelectionMicromoveByPad(int16_t pad)
         for (uint8_t s = sel->firstStep; s <= sel->lastStep; s++)
         {
             strPattern::strTrack::strStep* step = &currentPattern->track[t].step[s];
-            step->micromove = roundf(mapClamped<float>(pad, 0, 47, 0, 100));
+            step->micromove = encodeMicroMove(roundf(mapClamped<float>(pad, 0, 47, -50, 50)));
             somethingWasChanged = true;
         }
     }
@@ -1016,7 +1027,8 @@ void Sequencer::changeSelectionFxType(uint8_t index, int16_t value)
 
                 uint8_t previousType = _fx->type;
 
-                _fx->type = clamp<int>(interfaceGlobals.fxNameToId(name), 0, 47);
+                // PNEM: X FX: fxNameToId gives a valid type or 0, and X's type is above 47
+                _fx->type = interfaceGlobals.fxNameToId(name);
 
                 if (previousType != _fx->type && !isMultiSelection())
                 {
@@ -1410,6 +1422,8 @@ void Sequencer::setPatternHeader(strPattern* patt)
 void Sequencer::clearPattern(strPattern* patt)
 {
 
+    patt->loopMaskTag = 0;
+    patt->header.trackSpeedHi = 0;
     patt->swingRez = 0.0;
     patt->rezerwa1 = 0;
     patt->rezerwa2 = 0;
@@ -1451,6 +1465,32 @@ void Sequencer::insert(strSelection* selection)
         clearStep(&currentPattern->track[t].step[selection->firstStep],
                   ELEMENTS_ALL_NO_PREFERENCES);
     }
+}
+
+void Sequencer::rotateSelection(int direction, bool wholeTracks)
+{
+    if (!isSelectionCorrect(&selection) || !direction) return;
+    bool saved = false;
+    for (int t = selection.firstTrack; t <= selection.lastTrack; ++t)
+    {
+        const int first = wholeTracks ? 0 : selection.firstStep;
+        const int last = wholeTracks ? currentPattern->trackLastStep(t) : selection.lastStep;
+        if (last <= first) continue;
+        if (!saved) { newFileManager.storePatternUndoRevision(); saved = true; }
+        auto* steps = currentPattern->track[t].step;
+        const auto edge = steps[direction > 0 ? last : first];
+        if (direction > 0)
+        {
+            for (int s = last; s > first; --s) steps[s] = steps[s - 1];
+            steps[first] = edge;
+        }
+        else
+        {
+            for (int s = first; s < last; ++s) steps[s] = steps[s + 1];
+            steps[last] = edge;
+        }
+    }
+    if (saved) newFileManager.setActualPatternStructChanged();
 }
 
 void Sequencer::insertReversed(strSelection* selection)
@@ -1779,6 +1819,7 @@ AUDIO_CORE_RAM int16_t Sequencer::getFxMax(uint8_t fxID, bool forRandom)
 
         case fx.FX_TYPE_MICROMOVE: return 100;
         case fx.FX_TYPE_TEMPO: return MAX_TEMPO_FX;
+        case fx.FX_TYPE_TEMPO_MULTIPLIER: return 6; // PNEM: X FX: 1/8 .. 8
         case fx.FX_TYPE_SWING: return 75;
         case fx.FX_TYPE_OFF: return 0;
         case fx.FX_TYPE_RANDOM_INSTRUMENT: return 47;
@@ -1792,6 +1833,7 @@ AUDIO_CORE_RAM int16_t Sequencer::getFxMax(uint8_t fxID, bool forRandom)
         case fx.FX_TYPE_SEND_CC_C:
         case fx.FX_TYPE_SEND_CC_D:
         case fx.FX_TYPE_SEND_CC_E:
+        case fx.FX_TYPE_SYNTH_GAIN:
         case fx.FX_TYPE_SEND_CC_F: return 127;
 
         case fx.FX_TYPE_FILTER_LFO:
@@ -1839,6 +1881,7 @@ int16_t Sequencer::getFxDefault(uint8_t fxID)
     {
         case fx.FX_TYPE_OFF: return 0;
         case fx.FX_TYPE_TEMPO: return 60;
+        case fx.FX_TYPE_TEMPO_MULTIPLIER: return 3; // PNEM: X FX: 1
         case fx.FX_TYPE_SWING: return 50;
         case fx.FX_TYPE_ROLL: return 1;
         case fx.FX_TYPE_BREAK_PATTERN: return 1;
@@ -2043,6 +2086,13 @@ void Sequencer::makeFxValLabelWithAlgin(char* ptr,
             break;
         }
         case fx.FX_TYPE_MIDI_CHORD: strncpy(ptr, chordDefName[valAfterCorrection], len); break;
+        case fx.FX_TYPE_TEMPO_MULTIPLIER: // PNEM: X FX
+        {
+            static const char* const kTexts[7] = { "1/8", "1/4", "1/2", "1", "2", "4", "8" };
+            const char* text = kTexts[valueFromFx > 6 ? 6 : valueFromFx];
+            snprintf(ptr, len, align == fxValLabelAlign_right ? "%3s" : "%s", text);
+            break;
+        }
         case fx.FX_TYPE_TEMPO:
         {
             if (valueFromFx == getFxMin(fxType))
@@ -2094,7 +2144,7 @@ char Sequencer::getRollTypeChar(uint8_t val)
 }
 AUDIO_CORE_RAM uint8_t Sequencer::calcStepLength(uint8_t track, uint8_t step)
 {
-    uint8_t trackLen = getActualPattern()->track[0].length;
+    uint8_t trackLen = usesTrackLoop(track) ? currentPattern->trackLastStep(track) : getActualPattern()->track[0].length;
 
     uint8_t b = 1;
     for (uint8_t a = step + 1; a <= trackLen; a++, b++)
@@ -2114,6 +2164,7 @@ AUDIO_CORE_RAM uint8_t Sequencer::isTrackEngineMuted(uint8_t track)
     {
         return 1;
     }
+    if (engine.patternTrackExcluded(track)) return 1;
     return isSampleTrack(track) ? mtProject.values.trackMute[track]
                                 : mtProject.values.midiTrackMute[track % 8];
 }

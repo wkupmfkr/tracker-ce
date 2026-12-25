@@ -13,6 +13,7 @@ constexpr int kWtEnvLength = 128;
 extern int16_t g_wtEnvelopeBank[kWtEnvCount][kWtEnvLength];
 
 void initWavetableEnvelopes();
+bool loadedWtContour(uint8_t shape);
 void loadUserWavetablesFromSD(FileSystem* fs);
 
 AUDIO_CORE_FLASH int8_t unpackWarpX(uint8_t wtBend);

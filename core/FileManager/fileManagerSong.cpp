@@ -1,5 +1,6 @@
 #include "fileManagerDefs.h"
 #include "mtStructs.h"
+#include "songLoop.h"
 
 #include "core/interfacePopups.h"
 
@@ -15,12 +16,14 @@ void setPatternBitmask(int patternIdx, int trackIdx, bool value);
 AUDIO_CORE_RAM uint8_t cFileManager::getNextSongPattern()
 {
     strSong* song = &mtProject.song;
-    // A song that fills the whole playlist has no empty slot after its last one.
-    if (song->playlistPos >= SONG_MAX - 1)
+    // Song Loop: the block's next pattern; runs in the audio interrupt (asked again on each
+    // step of the preload's lookahead: the answer stays the same for a position)
+    int16_t pattern = songloop::nextPattern({ song->playlist, &song->playlistPos });
+    if (pattern >= 0)
     {
-        return song->playlist[0];
+        return pattern;
     }
-    return song->playlist[song->playlistPos + 1] > 0 ? song->playlist[song->playlistPos + 1]
+    return song->playlistPos + 1 < SONG_MAX && song->playlist[song->playlistPos + 1] > 0 ? song->playlist[song->playlistPos + 1]
                                                      : song->playlist[0];
 }
 uint8_t cFileManager::getSongPattern(uint8_t pos)
@@ -49,15 +52,23 @@ std::optional<int> cFileManager::getPatternPosInSong(uint8_t patternToSearch)
 void cFileManager::setSongPos(uint8_t pos)
 {
     strSong* song = &mtProject.song;
+    // Song Loop: a new position, so a preload decision is stale
+    songloop::songPositionSet();
     song->playlistPos = pos;
 }
 
 bool cFileManager::switchNextPatternInSong()
 {
     strSong* song = &mtProject.song;
-    if (song->playlistPos < SONG_MAX - 1 &&
-        song->playlist[++(song->playlistPos)] != PLAYLIST_EMPTY_SLOT)
+    // Song Loop: the position the preload chose; runs in the audio interrupt
+    int8_t switched = songloop::switchNext({ song->playlist, &song->playlistPos });
+    if (switched >= 0)
     {
+        return switched;
+    }
+    if (song->playlistPos + 1 < SONG_MAX && song->playlist[song->playlistPos + 1] != PLAYLIST_EMPTY_SLOT)
+    {
+        ++song->playlistPos;
         return 1;
     }
     else
@@ -152,6 +163,18 @@ void cFileManager::copySongTracks(char* currentProjectPath,
           std::max(srcPattern->track[0].length, destPattern->track[0].length);
     }
 
+    for (int i = 0; i < tracksNum; ++i)
+    {
+        const int source = trackStartSrc + i, dest = trackStartDest + i;
+        if (srcPattern->hasTrackLoop(source) || destPattern->hasTrackLoop(dest))
+            destPattern->setTrackLoop(dest, srcPattern->hasTrackLoop(source) ?
+                srcPattern->trackLastStep(source) : destPattern->track[0].length);
+    }
+    if (tracksNum == kAllTracks && (srcPattern->taggedLoops() || destPattern->taggedLoops()))
+    {
+        destPattern->initLoops();
+        destPattern->rezerwa2 = srcPattern->resetBars();
+    }
     sequencer.updateTrackLengths(destPattern);
 
     if (updatePatternBitmask(destPaternIdx, destPattern))

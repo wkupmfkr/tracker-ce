@@ -30,6 +30,7 @@
 #include "AudioStream.h"
 #include "VoiceStreamManager.h"
 #include "amplifier.h"
+#include "loopCrossfade.h"
 #include "mtStructs.h"
 
 class Timer;
@@ -119,7 +120,7 @@ class AudioPlayMemory : public AudioStream
     void setGranularPosition(uint16_t val);
     //*********
     //*****Wavetable
-    void setWavetableWindow(int16_t value);
+    void setWavetableWindow(float value);
     //*********
     //*****************************************************************
     //*********Wymuszanie Parametrów z Sequencera lub PerformanceMode
@@ -145,7 +146,7 @@ class AudioPlayMemory : public AudioStream
     //************Wavetable
     void setWavetableWindowForceFlag();
     void clearWavetableWindowForceFlag();
-    void setForcedWavetableWindow(uint32_t val);
+    void setForcedWavetableWindow(float val);
     //*********
     //************Pointy Loopów
     void setPointsForceFlag();
@@ -244,6 +245,8 @@ class AudioPlayMemory : public AudioStream
 
     // UPDATE Z PODZIALEM NA TRYBY
     audio_block_t* updateSingleShot();
+    bool cycleAuto = false;
+    audio_block_t* updateCycleLoop();
     audio_block_t* updateLoopForward();
     audio_block_t* updateLoopBackward();
     audio_block_t* updateLoopPingpong();
@@ -347,6 +350,27 @@ class AudioPlayMemory : public AudioStream
                                             currentPreCacheFrames);
     }
 
+    // PNEM: Loop crossfade. The instrument's crossfade in frames; none for a streamed sample (its
+    // frames across the seam aren't in RAM, and a miss would mute the voice).
+    inline uint32_t loopCrossfadeFrames() const
+    {
+        return currentIsStreamed ? 0 : mtProject.instrument[currentInstrIdx].loopCrossfadeFrames();
+    }
+
+    // PNEM: Loop crossfade. The frame at rel, interpolated towards rel + neighbour as the renders
+    // read their own (weight: the fraction's magnitude in 1/65535).
+    inline int16_t readInterpolatedAtRel(const int16_t* in,
+                                         int32_t rel,
+                                         int32_t neighbour,
+                                         int32_t weight) const
+    {
+        const int16_t s = readSampleAtRel(in, rel);
+        if (interpolationCondition)
+            return s;
+        const int32_t dif = readSampleAtRel(in, rel + neighbour) - s;
+        return (int16_t)(s + (int32_t)(((weight >> 2) * dif) >> 14));
+    }
+
     inline void updateStreamPlayhead(int32_t relOffset, int8_t dir)
     {
         if (currentIsStreamed && channel == 0 && voiceIndex >= 0)
@@ -438,7 +462,7 @@ class AudioPlayMemory : public AudioStream
     //********
     //********** Wavetable
     uint16_t wavetableWindowSize;
-    uint32_t currentWindow;
+    float currentWindow;
     uint32_t waveTablePosition;
 
     //********
@@ -481,7 +505,7 @@ class AudioPlayMemory : public AudioStream
     int8_t forcedTune;
     uint16_t forcedGlide;
     int8_t forcedFineTune;
-    uint32_t forcedWavetableWindow;
+    float forcedWavetableWindow;
     uint8_t forcedSlice;
     uint16_t forcedGranularPosition;
     uint16_t forcedGranularLength = MIN_GRANULAR_LENGTH;

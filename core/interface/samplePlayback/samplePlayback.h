@@ -34,6 +34,8 @@ class cSamplePlayback : public ModuleBase
     static constexpr int kNoTrack = -1;
     static constexpr int kNoInstrument = -1;
 
+    bool tempoGridEnabled = false;
+    void toggleTempoGrid();
     virtual void update();
     virtual void start(uint32_t options);
     virtual void stop();
@@ -56,7 +58,7 @@ class cSamplePlayback : public ModuleBase
         spectrumControl[1] = -1;
         pointsControl = -1;
         slicePointsControl = -1;
-        label[8] = { -1 };
+        for (auto& handle : label) handle = -1;
         // popupLabel = -1;
         lastSampleLength = 0;
     }
@@ -183,6 +185,8 @@ class cSamplePlayback : public ModuleBase
     elapsedMicros refreshPlayProgressValue = 0;
     float playPitch = 1.0;
     bool sliceScreenMode2;
+    bool splitInProgress = false;
+    char splitMessage[64];
     int8_t displayedTrack = kNoTrack;
     int16_t displayedInstrument = kNoInstrument;
 
@@ -218,8 +222,8 @@ class cSamplePlayback : public ModuleBase
     uint8_t lastSeqState = 0;
     uint8_t isPlayingSample = 0;
     uint8_t isPlayingWavetable = 0;
-    uint32_t currentEnvelopeWtPos;
-    uint32_t lastEnvelopeWtPos;
+    float currentEnvelopeWtPos;
+    float lastEnvelopeWtPos;
     uint32_t currentEnvelopeGranPos;
     uint32_t lastEnvelopeGranPos;
     uint32_t currentEnvelopeGranLen = 0;
@@ -240,7 +244,7 @@ class cSamplePlayback : public ModuleBase
     void cancelMultiFrame();
     //--------------------------------------
     uint8_t loadedInstrumentType = 0;
-    char wavetablePositionText[7];
+    char wavetablePositionText[16];
     char wavetableWindowSizeText[7];
     void showWavetablePosition();
     void showWavetableWindowSize();

@@ -1,3 +1,4 @@
+#include "pnemOptions.h"
 #include <string.h>
 
 #include "ConfigManager.h"
@@ -375,7 +376,24 @@ void checkConfig()
         if (mtConfig.values.perfSelectedValues[i] > 3)
             mtConfig.values.perfSelectedValues[i] = 0;
 
-        if (mtConfig.values.perfFxValues[i][0] != 0)
+        // PNEM: a Performance scene column keeps its scenes in all 16 bits of its four values
+        if (mtConfig.values.perfFxPlaces[i] == performanceDirectFxId)
+        {
+            for (int row = 0; row < 4; ++row)
+            {
+                auto& w = mtConfig.values.perfFxValues[i][row];
+                const uint16_t mask = row == 0 ? 0x0f00 : (row == 1 ? 0x7f00 : 0);
+                w = (w & mask) | (uint8_t(w) <= 128 ? uint8_t(w) : 0);
+            }
+            continue;
+        }
+        if (mtConfig.values.perfFxPlaces[i] == performanceSceneFxId)
+            continue;
+
+        // PNEM: a top row with a value of its own (MIDI CC A-F: the rest value) keeps it
+        if (mtConfig.values.perfFxValues[i][0] != 0 &&
+            !(performance.fxTopRowIsValue(mtConfig.values.perfFxPlaces[i]) &&
+              mtConfig.values.perfFxValues[i][0] > 0 && mtConfig.values.perfFxValues[i][0] <= 255))
             mtConfig.values.perfFxValues[i][0] = 0;
         if (mtConfig.values.perfFxValues[i][1] > 255 || mtConfig.values.perfFxValues[i][1] < -255)
             mtConfig.values.perfFxValues[i][1] = 0;
@@ -408,6 +426,9 @@ void checkConfig()
 
     if (mtConfig.general.recOptions > recOptions_max)
         mtConfig.general.recOptions = 0;
+    pnem::optionsFromConfig();
+    if (mtConfig.general.rootGuideOff != 1)
+        mtConfig.general.rootGuideOff = 0;
     if (mtConfig.general.recThreshold > recThreshold_max)
         mtConfig.general.recThreshold = recThreshold_default;
     if (mtConfig.general.performanceSource > 1)
@@ -572,9 +593,12 @@ void resetConfig()
     mtConfig.general.patternInfo = 0;
     mtConfig.general.lineInOutType = 0;
     mtConfig.general.previewVolume = PREVIEW_VOLUME_DEFAULT;
+    mtConfig.general.rootGuideOff = 0;
     mtConfig.general.recThreshold = recThreshold_default;
     mtConfig.general.noteDisplayMode = NoteDisplayMode::kNoteDisplayModeDefault;
     mtConfig.general.confirmFileDelete = 1;
+    mtConfig.interface.trkrViewFlags = 0;
+    pnem::optionsFromConfig();
 
     // interface ----------------------------------------
     mtConfig.interface.fxPopupDescription = 0;

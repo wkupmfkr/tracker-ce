@@ -157,7 +157,7 @@ void mtEffect::updateLoading()
         if (loadingParams.isAnyOtherProcessingOnFinish)
         {
             loadingParams.isAnyOtherProcessingOnFinish = false;
-            processSelection();
+            if (!processSelection()) processing.isApplyOnEnd = false;
         }
     }
 }
@@ -199,7 +199,7 @@ void mtEffect::apply()
     if (!applyParams.isProcessedData)
     {
         processSelection();
-        processing.isApplyOnEnd = 1;
+        processing.isApplyOnEnd = getProcessingSelectionState() || getLoadingState();
         return;
     }
 
@@ -246,7 +246,8 @@ bool mtEffect::processSelection()
         if (hasInstrumentSample)
         {
             loadingParams.isAnyOtherProcessingOnFinish = true;
-            startLoad(instr_idx);
+            if (startLoad(instr_idx) != LoadingResult::loadingSuccessful)
+                loadingParams.isAnyOtherProcessingOnFinish = false;
             return false;
         }
         else if (!processingWithoutCopying)
@@ -347,6 +348,7 @@ void mtEffect::updateProcessingSelection()
                     endProcessingState = true;
                     processingState = ProcessingState::copyingAfterProcessing;
                     processing.processParams.state = false;
+                    processing.isApplyOnEnd = false; // failed start must never commit a later Preview
                     applyParams.isProcessedData = 0;
                     undoParams.isEnable = 0;
                 }
@@ -496,8 +498,10 @@ void mtEffect::changeSelectionRange(uint16_t a, uint16_t b)
         b = temp;
     }
     assert(kChannels > 0);
-    length = (uint32_t)((uint32_t)b * (float)(confirmed[0].area.length) / MAX_16BIT);
-    addressShift = (uint32_t)((uint32_t)a * (float)(confirmed[0].area.length) / MAX_16BIT);
+    // Q16 endpoints are inclusive of 65535. A float product can truncate
+    // an exact endpoint by one frame and leave a tail after resampling.
+    length = uint32_t(uint64_t(b) * confirmed[0].area.length / MAX_16BIT);
+    addressShift = uint32_t(uint64_t(a) * confirmed[0].area.length / MAX_16BIT);
 
     for (uint32_t idx = 0; idx < kChannels; idx++)
     {

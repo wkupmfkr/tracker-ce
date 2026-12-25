@@ -6,7 +6,7 @@
 typedef struct
 {
     uint8_t useSpecialIcons = 0;
-    int8_t iconPositionInList;
+    int16_t iconPositionInList;
     uint8_t iconNum;
 
 } text_icon_t;
@@ -98,6 +98,8 @@ class cSongPlayer : public cDisplayControl
 
   private:
     void showList();
+    void showGroupedList();
+    bool groupedView;
     void drawTrackNames();
     void drawIcon(int pos, int row, int x, int y, int h);
     void fillBlocks();

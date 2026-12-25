@@ -155,8 +155,8 @@ void cSampleImporter::showDefaultScreen()
     display.setControlText(label[2], "Preview");
     display.setControlText(label[3], "Rename");
     display.setControlText(label[4], "Import"); // Preview
-    display.setControlText(label[5], "Delete");
-    display.setControlText2(label[5], "unused");
+    display.setControlText(label[5], "More"); // PNEM CE: Delete unused, Save instrument on the 2nd row
+    display.setControlText2(label[5], "");
     display.setControlText(label[6], "Preview Vol");
     display.setControlText2(label[6], "");
 
@@ -171,7 +171,7 @@ void cSampleImporter::showDefaultScreen()
     display.setControlColors(label[2], display.getTheme().activeButtonLabelsColors);
     display.setControlColors(label[3], display.getTheme().activeButtonLabelsColors);
     display.setControlColors(label[4], display.getTheme().activeButtonLabelsColors);
-    display.setControlColors(label[5], display.getTheme().activeButtonLabelsColors);
+    display.setControlColors(label[5], display.getTheme().moreButtonColors);
     display.setControlColors(label[6], display.getTheme().activeLabelsColors);
     display.setControlColors(label[7], display.getTheme().activeButtonLabelsColors);
 
@@ -194,6 +194,7 @@ void cSampleImporter::showDefaultScreen()
     display.setControlValue(label[3], 0);
     display.setControlValue(label[4], 0);
 
+    pnemShowRow();
     updateMemoryButtonLabel();
 
     display.setControlValue(bgLabel, 255); // 0b11111111
@@ -479,6 +480,7 @@ void cSampleImporter::showRename()
 
 void cSampleImporter::showAddOrEnter(bool isShiftPressed)
 {
+    if (pnemMorePage) { pnemRow2Colors(); return; }
     if (isFolderRow(selectedFile))
     {
         display.setControlText(label[0], "Enter");
@@ -573,14 +575,8 @@ void cSampleImporter::renameColorControl()
 
 void cSampleImporter::deleteUnusedColorControl()
 {
-    const uint32_t* colors = display.getTheme().inactiveButtonLabelsColors;
-
-    if (selectedPlace == 1)
-    {
-        colors = display.getTheme().activeButtonLabelsColors;
-    }
-
-    display.setControlColors(label[5], colors);
+    // PNEM CE: the button is More now (Delete unused is on its second row)
+    display.setControlColors(label[5], display.getTheme().moreButtonColors);
     display.refreshControl(label[5]);
 }
 
@@ -849,6 +845,8 @@ void cSampleImporter::showImportScreen()
     display.setControlText(label[2], "End");
     display.setControlText(label[4], "Import");
     display.setControlText2(label[4], "Stream");
+    display.setControlText(label[3], "Zoom");
+    showImportZoom();
     display.setControlText(label[5], "Cancel");
     display.setControlText(label[6], "Import");
     display.setControlText2(label[6], "Low quality");
@@ -898,7 +896,7 @@ void cSampleImporter::hideImportScreen()
 
 void cSampleImporter::showImportStartPointValue()
 {
-    float recTimeValue = importSampleSamplesCount / 44100.0;
+    float recTimeValue = importSampleSamplesCount / float(importSampleRate);
     float localStartPoint = (recTimeValue * importStartPoint) / MAX_16BIT;
 
     snprintf(startPointValueText, sizeof(startPointValueText), "%.3fs", localStartPoint);
@@ -911,7 +909,7 @@ void cSampleImporter::showImportStartPointValue()
 
 void cSampleImporter::showImportEndPointValue()
 {
-    float recTimeValue = importSampleSamplesCount / 44100.0;
+    float recTimeValue = importSampleSamplesCount / float(importSampleRate);
     float localEndPoint = (recTimeValue * importEndPoint) / MAX_16BIT;
 
     snprintf(endPointValueText, sizeof(endPointValueText), "%.3fs", localEndPoint);
@@ -925,9 +923,9 @@ void cSampleImporter::showImportEndPointValue()
 void cSampleImporter::showImportPreviewValue()
 {
     float playTimeValue =
-      ((playProgressValue * ((float)importSampleSamplesCount / MAX_16BIT)) / 44100.0);
+      ((playProgressValue * ((float)importSampleSamplesCount / MAX_16BIT)) / float(importSampleRate));
     float localEndPoint =
-      ((importSampleSamplesCount * ((float)importPreviewEndPoint / MAX_16BIT)) / 44100.0);
+      ((importSampleSamplesCount * ((float)importPreviewEndPoint / MAX_16BIT)) / float(importSampleRate));
     if (playTimeValue >= (localEndPoint - 0.01))
         playTimeValue = localEndPoint;
 

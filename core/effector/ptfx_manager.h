@@ -6,7 +6,7 @@
 #include "tracker_plugin.h"
 #include <stdint.h>
 
-static constexpr uint16_t kBuiltInEffectsCount = 17;
+static constexpr uint16_t kBuiltInEffectsCount = 18; // PNEM CE: + WT Cycle
 
 struct PtfxEntry
 {

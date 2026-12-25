@@ -1,3 +1,4 @@
+#include "pnemOptions.h"
 #include "mtStructs.h"
 #include "patternEditor/patternEditor.h"
 #include <algorithm>
@@ -52,6 +53,11 @@ static void functNameTrack();
 
 static void functClockWarningPopupButtons(uint8_t button, uint8_t state);
 
+enum class MoreGesture { Idle, Pressed, Paging };
+static bool editingTrackSpeed = false;
+static int16_t lastDisplayedTrackStep[kAllTracks];
+static MoreGesture moreGesture = MoreGesture::Idle;
+static void functMore(uint8_t state);
 static void functNextActionButtonPage();
 
 // pozostale
@@ -216,10 +222,13 @@ void cPatternEditor::update()
 
     patternRefreshTimer = 0;
 
+    // FX release, note gates and a moving playhead can coincide in one UI tick.
+    bool padsUpdated = false;
     if (refreshAfterReleaseFx == true)
     {
         refreshAfterReleaseFx = false;
         lightUpPadBoard();
+        padsUpdated = true;
     }
 
     // opozniania pokazywania step popupow
@@ -251,6 +260,39 @@ void cPatternEditor::update()
 
     readPatternState();
 
+#ifndef TRACKER_MINI
+    // Gates and delayed notes can change in the middle of a step. Compare
+    // 16 small snapshots before doing any pad redraws, even in Rec mode.
+    static uint32_t lastPads[16] = {};
+    static bool wasPreviewing = false;
+    if (!fillState && selectedPlace < 0 && !keyboardManager.getState() &&
+        mtPopups.getStepPopupState() == stepPopupNone && !mtPopups.isNoteKeyboardPopupActive())
+    {
+        const bool previewing = sequencer.isPlay() && editParam == EditNote;
+        bool changed = wasPreviewing != previewing;
+        wasPreviewing = previewing;
+        if (previewing && mtConfig.general.padPreviewInPatternEdit != padPreviewModeOff)
+        {
+            const bool triggered = pnem::option(pnem::kPlayingNotes);
+            const bool all = mtConfig.general.padPreviewInPatternEdit == padPreviewModePattern;
+            const int first = all ? 0 : trackerPattern.actualTrack;
+            const int limit = all ? getProjectMaxTracks() : std::min<int>(kAllTracks, first + 1);
+            for (int t = first; t < limit; ++t)
+            {
+                const uint32_t v = triggered ? sequencer.triggeredPads(t)
+                                             : uint32_t(sequencer.displayedTrackStep(t)) + 1u;
+                changed |= v != lastPads[t];
+                lastPads[t] = v;
+            }
+        }
+        if (changed && !padsUpdated)
+        {
+            lightUpPadBoard();
+            padsUpdated = true;
+        }
+    }
+#endif
+
     if (sequencer.isStop())
     {
         // jesli ostatnio bylo odtwarzane zaznaczenie to cofnij playhed na 0
@@ -267,7 +309,9 @@ void cPatternEditor::update()
 
     showLength();
 
-    if (!refreshPlayheadOnScreen() && editMode)
+    if (editingTrackSpeed) showStep();
+
+    if (editMode && !sequencer.splitPlayheadsActive() && !refreshPlayheadOnScreen())
     {
         return;
     }
@@ -291,15 +335,19 @@ void cPatternEditor::update()
     }
     else
     {
+        bool trackMoved = false;
+        if (sequencer.splitPlayheadsActive())
+            for (int t = 0; t < kAllTracks; ++t)
+                trackMoved |= lastDisplayedTrackStep[t] != sequencer.displayedTrackStep(t);
         if (trackerPattern.showPlayhead == true &&
-            trackerPattern.playheadPosition == lastPatternPosition)
+            trackerPattern.playheadPosition == lastPatternPosition && !trackMoved)
         {
             return;
         }
         trackerPattern.showPlayhead = true;
     }
 
-    if (!sequencer.isStop())
+    if (!padsUpdated && !sequencer.isStop())
     {
         lightUpPadBoard();
     }
@@ -310,10 +358,21 @@ void cPatternEditor::update()
 
 void cPatternEditor::start(uint32_t options)
 {
+    editingTrackSpeed = false;
+    editTrackLoop = false;
     (void)options;
 
     moduleRefresh = 1;
     patternButtonReleaseActive = 0;
+    // Enter Pattern at the configured width. A temporary toggle is not saved.
+    const bool eight = pnem::option(pnem::kEightTrackView);
+    {
+        patternViewMode = eight ? kPnemEightTrackColumns : 0;
+        selectedParams[0] = selectedParams[1] = 0;
+        patternViewChanged = 0;
+        focusOnActual();
+        display.setControlValue(patternControl, patternViewMode);
+    }
 
     undoRedoButtonReleaseBlocker = 1;
 
@@ -327,13 +386,6 @@ void cPatternEditor::start(uint32_t options)
     trackerPattern.tracksCount = getProjectMaxTracks();
 
     trackerPattern.showTrackNames = true;
-    for (int nameIdx = 0; nameIdx < 16; nameIdx++)
-    {
-        trackerPattern.tracksNames[nameIdx] =
-          nameIdx < kSampleTracks ? &mtProject.values.TrackNames[nameIdx][0]
-                                  : &mtProject.values.midiTrackNames[nameIdx - kSampleTracks][0];
-    }
-
     switch (mtConfig.general.patternInfo)
     {
         case 0: songTimer.show(); break;
@@ -359,6 +411,7 @@ void cPatternEditor::start(uint32_t options)
 
 void cPatternEditor::stop()
 {
+    moreGesture = MoreGesture::Idle;
     if (mtPopups.isNoteKeyboardPopupActive())
     {
         mtPopups.toggleNoteKeyboardPopup();
@@ -622,12 +675,35 @@ void cPatternEditor::refreshPattern()
         trackerPattern.middleVisibleStep = trackerPattern.actualStep;
     }
 
+    trackerPattern.changedTrackMask = 0;
+    trackerPattern.splitPlayheads = sequencer.splitPlayheadsActive();
     for (uint8_t trackIdx = 0; trackIdx < kAllTracks; trackIdx++)
     {
+        const char* name = isSampleTrack(trackIdx) ? mtProject.values.TrackNames[trackIdx]
+                                                  : mtProject.values.midiTrackNames[trackIdx - kSampleTracks];
+        const int loopStep = trackerPattern.splitPlayheads ? sequencer.displayedTrackStep(trackIdx) : -1;
+        lastDisplayedTrackStep[trackIdx] = loopStep;
+        trackerPattern.loopMarkerRows[trackIdx] = 0;
+        if (seq->trackLastStep(trackIdx) != seq->track[0].length || seq->trackSpeed(trackIdx) != 3)
+            trackerPattern.changedTrackMask |= uint16_t(1u << trackIdx);
+        trackerPattern.tracksNames[trackIdx] = name;
+        if (seq->hasTrackLoop(trackIdx) || seq->trackSpeed(trackIdx) != 3)
+        {
+            static char loopLabels[kAllTracks][40];
+            const int length = seq->trackLastStep(trackIdx) + 1;
+            char defaultName[12];
+            snprintf(defaultName, sizeof(defaultName), isSampleTrack(trackIdx) ? "Track %d" : "Midi %d", trackIdx + 1);
+            const char* suffix = strcmp(name, defaultName) == 0 ? "" : name;
+            if (loopStep >= 0)
+                snprintf(loopLabels[trackIdx], sizeof(loopLabels[0]), "T%d %d/%d %s %.7s", trackIdx + 1, loopStep + 1, length, seq->trackSpeed(trackIdx) == 3 ? "" : Sequencer::trackSpeedText(seq->trackSpeed(trackIdx)), suffix);
+            else
+                snprintf(loopLabels[trackIdx], sizeof(loopLabels[0]), "T%d L%d %s %.7s", trackIdx + 1, length, seq->trackSpeed(trackIdx) == 3 ? "" : Sequencer::trackSpeedText(seq->trackSpeed(trackIdx)), suffix);
+            trackerPattern.tracksNames[trackIdx] = loopLabels[trackIdx];
+        }
         // sprawdzanie mutow
-        trackerPattern.inactive[trackIdx] = isSampleTrack(trackIdx)
+        trackerPattern.inactive[trackIdx] = engine.patternTrackExcluded(trackIdx) || (isSampleTrack(trackIdx)
                                               ? mtProject.values.trackMute[trackIdx]
-                                              : mtProject.values.midiTrackMute[trackIdx % 8];
+                                              : mtProject.values.midiTrackMute[trackIdx % 8]);
 
         for (uint8_t rowIdx = 0; rowIdx < 15; rowIdx++)
         {
@@ -661,6 +737,9 @@ void cPatternEditor::refreshPattern()
                 }
             }
 
+            if (!emptyStep && loopStep >= 0 && seqStepIdx == loopStep)
+                trackerPattern.loopMarkerRows[trackIdx] |= 1u << rowIdx;
+
             if (emptyStep)
             {
                 row.note[0] = 0;
@@ -691,15 +770,12 @@ void cPatternEditor::refreshPattern()
 
             if (seqStep.note >= 0)
             {
-                const char* noteName =
-                  (mtConfig.general.noteDisplayMode == NoteDisplayMode::kNoteDisplayTraditional)
-                    ? mtNotesTraditional[seqStep.note]
-                    : mtNotes[seqStep.note];
-                row.note[0] = noteName[0];
-                row.note[1] = noteName[1];
-                row.note[2] = noteName[2];
-                row.note[3] = noteName[3];
-                row.note[4] = noteName[4];
+                const bool synth = isSynthInstrument(seqStep.instrument);
+                const int displayNote = seqStep.note - (synth ? 24 : 0);
+                const char* noteLabel = displayNote >= 0 && displayNote < 128 &&
+                  mtConfig.general.noteDisplayMode == NoteDisplayMode::kNoteDisplayTraditional
+                    ? mtNotesTraditional[displayNote] : instrumentNoteLabel(seqStep.note, synth);
+                memcpy(row.note, noteLabel, sizeof(row.note));
                 showInstrument = true;
             }
             else if (seqStep.note == Sequencer::STEP_NOTE_OFF_DEFAULT)
@@ -732,7 +808,8 @@ void cPatternEditor::refreshPattern()
                 row.note[1] = '-';
                 row.note[2] = '-';
                 row.note[3] = 0;
-                if (seqStep.instrument >= kSampleInstrumentsCount)
+                // Slot 01 shares the default zero byte with a completely blank step.
+                if (seqStep.instrument != 0 && seqStep.instrument < kTotalInstrumentsCount)
                 {
                     showInstrument = true;
                 }
@@ -781,14 +858,18 @@ void cPatternEditor::refreshPattern()
 
             if (isMicVolView)
             {
-                if (seqStep.micromove >= 0)
+                if (Sequencer::hasMicroMove(seqStep.micromove))
                 {
+                    if (seqStep.micromove < -1) {
+                        snprintf(row.fx[0], 5, "%4d", Sequencer::microMoveValue(seqStep.micromove));
+                    } else {
                     row.fx[0][0] = 'm';
                     sequencer.makeFxValLabelWithAlgin(&row.fx[0][1],
                                                       4,
                                                       sequencer.fx.FX_TYPE_MICROMOVE,
                                                       seqStep.micromove,
                                                       Sequencer::fxValLabelAlign_right);
+                    }
                 }
                 else
                 {
@@ -1114,8 +1195,8 @@ void cPatternEditor::cancelPopups()
                 case stepPopupOnlyMidiInstr:
                 case stepPopupOnlySynthAndMidiInstr:
                 {
-                    sendSelection();
-                    sequencer.setSelectionInstrument(mtProject.values.lastUsedInstrument);
+                    // Instrument picker only changes lastUsedInstrument. Explicit
+                    // instrument-column editing remains available outside the picker.
                 }
                 break;
 
@@ -1326,6 +1407,20 @@ const uint8_t changeStepVals[changeLengthVals_elements] = { 0, 1, 2, 4, 8, 16, 3
 void cPatternEditor::changeActualPatternLength(int16_t value)
 {
     Sequencer::strPattern* pattern = sequencer.getPatternToUI();
+    if (editTrackLoop)
+    {
+        const int track = trackerPattern.actualTrack;
+        const auto last = clamp<int>(pattern->trackLastStep(track) + value, 0, pattern->track[0].length);
+        if (last != pattern->trackLastStep(track) || (last == pattern->track[0].length && pattern->hasTrackLoop(track)))
+        {
+            pattern->setTrackLoop(track, last);
+            refreshPattern();
+            newFileManager.setActualPatternStructChanged();
+        }
+        showLength(1);
+        return;
+    }
+
 
     if (pattern->track[0].length + value < 0)
         pattern->track[0].length = 0;
@@ -1334,8 +1429,7 @@ void cPatternEditor::changeActualPatternLength(int16_t value)
     else
         pattern->track[0].length += value;
 
-    for (uint8_t i = 1; i < 8; i++)
-        pattern->track[i].length = pattern->track[0].length;
+    sequencer.updateTrackLengths(pattern);
 
     trackerPattern.patternLength = pattern->track[0].length + 1;
 
@@ -1351,6 +1445,15 @@ void cPatternEditor::changeActualPatternLength(int16_t value)
 void cPatternEditor::changeActualPatternLengthByDefinedValues(int16_t dir)
 {
     Sequencer::strPattern* pattern = sequencer.getPatternToUI();
+    if (editTrackLoop)
+    {
+        pattern->initLoops();
+        pattern->rezerwa2 = clamp<int>(pattern->resetBars() + dir, 0, 64);
+        newFileManager.setActualPatternStructChanged();
+        showLength(1);
+        return;
+    }
+
 
     if (dir > 0)
     {
@@ -1375,8 +1478,7 @@ void cPatternEditor::changeActualPatternLengthByDefinedValues(int16_t dir)
         }
     }
 
-    for (uint8_t i = 1; i < 8; i++)
-        pattern->track[i].length = pattern->track[0].length;
+    sequencer.updateTrackLengths(pattern);
 
     trackerPattern.patternLength = pattern->track[0].length + 1;
 
@@ -1393,11 +1495,24 @@ void cPatternEditor::changeActualPatternLengthByDefinedValues(int16_t dir)
 void cPatternEditor::setActualPatternLength(int16_t value)
 {
     Sequencer::strPattern* pattern = sequencer.getPatternToUI();
+    if (editTrackLoop)
+    {
+        const int track = trackerPattern.actualTrack;
+        const auto last = clamp<int>(value, 0, pattern->track[0].length);
+        if (last != pattern->trackLastStep(track) || (last == pattern->track[0].length && pattern->hasTrackLoop(track)))
+        {
+            pattern->setTrackLoop(track, last);
+            refreshPattern();
+            newFileManager.setActualPatternStructChanged();
+        }
+        showLength(1);
+        return;
+    }
+
 
     pattern->track[0].length = clamp<int>(value, 0, Sequencer::MAXSTEP);
 
-    for (uint8_t i = 1; i < 8; i++)
-        pattern->track[i].length = pattern->track[0].length;
+    sequencer.updateTrackLengths(pattern);
 
     trackerPattern.patternLength = pattern->track[0].length + 1;
 
@@ -1411,8 +1526,26 @@ void cPatternEditor::setActualPatternLength(int16_t value)
     newFileManager.setActualPatternStructChanged();
 }
 
+bool cPatternEditor::isEditingTrackSpeed() const { return editingTrackSpeed; }
+
+void cPatternEditor::changeTrackSpeed(int16_t value)
+{
+    auto* pattern = sequencer.getPatternToUI();
+    const int track = trackerPattern.actualTrack;
+    const int code = clamp<int>(pattern->trackSpeed(track) + (value > 0 ? 1 : value < 0 ? -1 : 0), 0, 6);
+    if (code != pattern->trackSpeed(track))
+    {
+        newFileManager.storePatternUndoRevision();
+        pattern->setTrackSpeed(track, code);
+        newFileManager.setActualPatternStructChanged();
+        refreshPattern();
+    }
+    showStep();
+}
+
 void cPatternEditor::changeActualPatternEditStep(int16_t value)
 {
+    if (editingTrackSpeed) { changeTrackSpeed(value); return; }
     mtProject.values.patternEditStep =
       clamp<int>(mtProject.values.patternEditStep + value, 0, PATTERN_EDIT_STEP_MAX);
 
@@ -1422,6 +1555,7 @@ void cPatternEditor::changeActualPatternEditStep(int16_t value)
 }
 void cPatternEditor::changeActualPatternEditStepByDefinedValues(int16_t value)
 {
+    if (editingTrackSpeed) { changeTrackSpeed(value); return; }
 
     if (value > 0)
     {
@@ -1453,6 +1587,7 @@ void cPatternEditor::changeActualPatternEditStepByDefinedValues(int16_t value)
 
 void cPatternEditor::setActualPatternEditStep(int16_t value)
 {
+    if (editingTrackSpeed) return; // avoid changing Step jump with pads during speed editing
 
     mtProject.values.patternEditStep = clamp<int>(value, 0, PATTERN_EDIT_STEP_MAX);
 
@@ -1460,34 +1595,57 @@ void cPatternEditor::setActualPatternEditStep(int16_t value)
 }
 
 //======================================================================================================================
+// Track numbers are captured on press so a bank change cannot redirect a gesture.
+static uint8_t pressedTrack[8];
+static uint8_t pendingTrackButtons;
+static uint8_t heldTrackButtons;
+static bool shiftReleasedDuringTrackGesture;
+
 static void functMuteTrack(uint8_t button, uint8_t state)
 {
+    const uint8_t bit = 1u << button;
     if (state == buttonPress)
     {
-        bool midiTrack = !isSampleTrack(PTE->trackerPattern.actualTrack);
-        int trackIdx = midiTrack ? button + 8 : button;
-
-        if (trackIdx >= getProjectMaxTracks())
-        {
-            return;
-        }
-
-        auto& mute =
-          midiTrack ? mtProject.values.midiTrackMute[button] : mtProject.values.trackMute[button];
-
-        mute = !mute;
-        if (!midiTrack)
-        {
-            engine.muteTrack(button, mtProject.values.trackMute[button]);
-        }
-        PTE->trackerPattern.inactive[trackIdx] = mute;
-
-        display.refreshControl(PTE->patternControl);
-
-        PTE->showMuteButtons(1, midiTrack);
-
-        PTE->setProjectSaveFlags();
+        const int track = button + (isSampleTrack(PTE->trackerPattern.actualTrack) ? 0 : 8);
+        if (track >= getProjectMaxTracks()) return;
+        pressedTrack[button] = track;
+        pendingTrackButtons |= bit;
+        heldTrackButtons &= ~bit;
+        return;
     }
+    if (!(pendingTrackButtons & bit)) return;
+    const int track = pressedTrack[button];
+    if (state == buttonHold && !(heldTrackButtons & bit) && !shiftReleasedDuringTrackGesture)
+    {
+        heldTrackButtons |= bit;
+        engine.patternSoloTracks ^= 1u << track;
+        for (int i = 0; i < kSampleTracks; ++i)
+            engine.muteTrack(i, mtProject.values.trackMute[i]);
+    }
+    else if (state == buttonRelease)
+    {
+        pendingTrackButtons &= ~bit;
+        if (!(heldTrackButtons & bit))
+        {
+            auto& mute = isSampleTrack(track) ? mtProject.values.trackMute[track]
+                                              : mtProject.values.midiTrackMute[track - kSampleTracks];
+            mute = !mute;
+            if (isSampleTrack(track)) engine.muteTrack(track, mute);
+            PTE->setProjectSaveFlags();
+        }
+    }
+    else return;
+
+    for (int i = 0; i < kAllTracks; ++i)
+        PTE->trackerPattern.inactive[i] = engine.patternTrackExcluded(i) ||
+            (isSampleTrack(i) ? mtProject.values.trackMute[i] : mtProject.values.midiTrackMute[i - kSampleTracks]);
+    display.refreshControl(PTE->patternControl);
+    if (shiftReleasedDuringTrackGesture && !pendingTrackButtons)
+    {
+        shiftReleasedDuringTrackGesture = false;
+        PTE->refreshEditState();
+    }
+    else PTE->showMuteButtons(1, !isSampleTrack(PTE->trackerPattern.actualTrack));
 }
 
 static void functRecArmTrack(uint8_t button, uint8_t state)
@@ -1595,8 +1753,8 @@ void cPatternEditor::changeFillData(int16_t value, bool rollListOver)
             ptrVal = &fillData[fillIdx].from;
             if (isMicVolView && editParam >= EditFx1)
             {
-                min = 0;
-                max = 100;
+                min = editParam == EditFx1 ? -50 : 0;
+                max = editParam == EditFx1 ? 50 : 100;
             }
             else
             {
@@ -1622,8 +1780,8 @@ void cPatternEditor::changeFillData(int16_t value, bool rollListOver)
             ptrVal = &fillData[fillIdx].to;
             if (isMicVolView && editParam >= EditFx1)
             {
-                min = 0;
-                max = 100;
+                min = editParam == EditFx1 ? -50 : 0;
+                max = editParam == EditFx1 ? 50 : 100;
             }
             else
             {
@@ -1708,16 +1866,15 @@ void cPatternEditor::changneFillDataByPad(uint8_t pad)
             if (editParam == EditNote)
             {
                 bool isBeatSlice =
-                  mtProject.values.lastUsedInstrument < kSampleInstrumentsCount &&
-                  mtProject.instrument[mtProject.values.lastUsedInstrument].playMode ==
-                    playModeBeatSlice;
+                  (isSampleInstrument(mtProject.values.lastUsedInstrument) &&
+                   mtProject.instrument[mtProject.values.lastUsedInstrument].playMode == playModeBeatSlice);
 
                 fillData[fillIdx].from = mtPadBoard.getNoteFromPad(pad, isBeatSlice);
             }
             else if (editParam == EditInstr)
                 fillData[fillIdx].from = pad;
             else if (isMicVolView)
-                fillData[fillIdx].from = roundf(mapClamped<float>(pad, 0, 47, 0, 100));
+                fillData[fillIdx].from = roundf(mapClamped<float>(pad, 0, 47, editParam == EditFx1 ? -50 : 0, editParam == EditFx1 ? 50 : 100));
             else
             {
                 int16_t min_fx =
@@ -1739,16 +1896,15 @@ void cPatternEditor::changneFillDataByPad(uint8_t pad)
             if (editParam == EditNote)
             {
                 bool isBeatSlice =
-                  mtProject.values.lastUsedInstrument < kSampleInstrumentsCount &&
-                  mtProject.instrument[mtProject.values.lastUsedInstrument].playMode ==
-                    playModeBeatSlice;
+                  (isSampleInstrument(mtProject.values.lastUsedInstrument) &&
+                   mtProject.instrument[mtProject.values.lastUsedInstrument].playMode == playModeBeatSlice);
 
                 fillData[fillIdx].to = mtPadBoard.getNoteFromPad(pad, isBeatSlice);
             }
             else if (editParam == EditInstr)
                 fillData[fillIdx].to = pad;
             else if (isMicVolView)
-                fillData[fillIdx].to = roundf(mapClamped<float>(pad, 0, 47, 0, 100));
+                fillData[fillIdx].to = roundf(mapClamped<float>(pad, 0, 47, editParam == EditFx1 ? -50 : 0, editParam == EditFx1 ? 50 : 100));
             else
             {
                 int16_t min_fx =
@@ -2078,6 +2234,15 @@ void functEncoder(int16_t value)
         return;
     }
 
+    // A quick turn before the popup delay must not insert a default note.
+    if (PTE->buttons->isButtonPressed(interfaceButtonInstr) &&
+        PTE->editParam == cPatternEditor::EditInstr && (PTE->editMode == 1 || sequencer.isRec()))
+    {
+        PTE->showInstrumentPopup();
+        mtPopups.changeStepPopupValue(interfaceGlobals.invertValForList ? -value : value);
+        return;
+    }
+
     if (PTE->editMode == 0)
     {
         value = interfaceGlobals.invertValForList ? -value : value;
@@ -2138,6 +2303,19 @@ static void functShift(uint8_t state)
         return;
     }
 
+    if (PTE->selectedPlace == 2 && (state == buttonPress || state == buttonRelease))
+    {
+        editingTrackSpeed = state == buttonPress;
+        PTE->showStep();
+        return;
+    }
+    // Length first keeps Shift's normal track-mute shortcut available.
+    if (PTE->selectedPlace == 1 && (state == buttonPress || state == buttonRelease))
+    {
+        PTE->editTrackLoop = state == buttonPress;
+        PTE->showLength(1);
+        return;
+    }
     if (state == buttonPress)
     {
         if (mtPopups.getStepPopupState() !=
@@ -2156,6 +2334,8 @@ static void functShift(uint8_t state)
         {
             if (PTE->selectedPlace < 0)
             {
+                pendingTrackButtons = heldTrackButtons = 0;
+                shiftReleasedDuringTrackGesture = false;
                 PTE->showMuteButtons(1, !isSampleTrack(PTE->trackerPattern.actualTrack));
                 PTE->setMuteFunct(1);
             }
@@ -2170,7 +2350,11 @@ static void functShift(uint8_t state)
         //			PTE->trackerPattern.selectState = 1;
         //		}
 
-        // PTE->showMuteButtons(0);
+        if (pendingTrackButtons)
+        {
+            shiftReleasedDuringTrackGesture = true;
+            return;
+        }
         PTE->refreshEditState(); // <<== zawiera PTE->refreshActualActionButtonPage();
 
         if (mtPopups.isNoteKeyboardPopupActive())
@@ -2178,6 +2362,32 @@ static void functShift(uint8_t state)
             mtPopups.toggleNoteKeyboardPopup(InterfacePopups::noteKeyboardOption::kForceShow);
         }
     }
+}
+
+static bool jumpTrackPage(int direction)
+{
+    if (moreGesture == MoreGesture::Idle ||
+        !PTE->buttons->isButtonPressed(interfaceButton7))
+        return false;
+
+    moreGesture = MoreGesture::Paging;
+    auto& grid = PTE->trackerPattern;
+    const int width = PTE->patternViewMode > 0 ? 8 : 4;
+    const int page = grid.actualTrack / width;
+    const int nextPage = clamp<int>(page + direction, 0, (getProjectMaxTracks() - 1) / width);
+    if (page == nextPage)
+        return true;
+
+    const int pageStart = nextPage * width;
+    grid.actualTrack = clamp<int>(pageStart + grid.actualTrack % width, 0, getProjectMaxTracks() - 1);
+    grid.firstVisibleTrack = clamp<int>(pageStart, 0, std::max<int>(0, int(getProjectMaxTracks()) - width));
+    grid.selectState = 1;
+    grid.selectColumn = 0;
+    PTE->isSelectingNow = 0;
+    PTE->showFxInfo();
+    PTE->lightUpPadBoard();
+    display.refreshControl(PTE->patternControl);
+    return true;
 }
 
 static void functLeft()
@@ -2227,7 +2437,8 @@ static void functLeft()
         return;
     }
 
-    PTE->changeActualStep(moveLeft);
+    if (!jumpTrackPage(-1))
+        PTE->changeActualStep(moveLeft);
 }
 
 static void functRight()
@@ -2277,11 +2488,27 @@ static void functRight()
         return;
     }
 
-    PTE->changeActualStep(moveRight);
+    if (!jumpTrackPage(1))
+        PTE->changeActualStep(moveRight);
+}
+
+static bool rotateGesture(int direction)
+{
+    if (moreGesture == MoreGesture::Idle || PTE->fillState || PTE->selectedPlace >= 0 ||
+        !PTE->buttons->isButtonPressed(interfaceButton7)) return false;
+    moreGesture = MoreGesture::Paging; // consume More release, without changing pages
+    if (!PTE->editMode || mtPopups.getStepPopupState() != stepPopupNone) return true;
+    sendSelection();
+    sequencer.rotateSelection(direction, !isMultiSelection() || PTE->trackerPattern.selectColumn);
+    PTE->refreshPattern();
+    PTE->showFxInfo();
+    PTE->lightUpPadBoard();
+    return true;
 }
 
 static void functUp()
 {
+    if (rotateGesture(-1)) return;
     if (PTE->fillState > 0)
     {
         bool isList = (PTE->fillPlace == 0 || PTE->fillPlace == 2 || PTE->fillPlace == 3) ||
@@ -2315,6 +2542,7 @@ static void functUp()
 
 static void functDown()
 {
+    if (rotateGesture(1)) return;
     if (PTE->fillState > 0)
     {
         bool isList = (PTE->fillPlace == 0 || PTE->fillPlace == 2 || PTE->fillPlace == 3) ||
@@ -2375,6 +2603,7 @@ void cPatternEditor::changeActualStep(uint8_t direction)
 void cPatternEditor::previousTrack()
 {
     uint8_t shiftPressed = buttons->isButtonPressed(interfaceButtonShift);
+    if (!shiftPressed && pnemWrapTrack(false)) return;
 
     if (PTE->editMode || sequencer.isStop())
     {
@@ -2445,6 +2674,7 @@ void cPatternEditor::nextTrack()
 {
 
     uint8_t shiftPressed = buttons->isButtonPressed(interfaceButtonShift);
+    if (!shiftPressed && pnemWrapTrack(true)) return;
 
     if (PTE->editMode || sequencer.isStop())
     {
@@ -2713,6 +2943,76 @@ static void functNote(uint8_t state)
 }
 
 //-----------------------------------------------------------------------------------
+void cPatternEditor::previewInstrumentPad(uint8_t pad, uint8_t state)
+{
+    if (pad >= 48) return;
+    if (state == buttonPress) {
+        instrumentPickerUsed = true;
+        instrumentPickerPads |= uint64_t(1) << pad;
+    } else if (state == buttonRelease) {
+        instrumentPickerPads &= ~(uint64_t(1) << pad);
+    } else return;
+#ifdef FEATURE_SYNTH
+    sequencer.previewSelectedInstrument(state == buttonPress, pad);
+#endif
+}
+
+// An Instrument + Delete chord takes precedence over any pad/wheel edits
+// until release. Keep guarding Delete holds if Instrument is released first.
+static bool pickerDeleted = false;
+static bool ignorePickerDeleteHold = false;
+
+static void commitPickedInstrument(bool erase = false)
+{
+    if (PTE->editMode != 1 && !sequencer.isRec()) return;
+    const auto& grid = PTE->trackerPattern;
+    const int instrument = mtProject.values.lastUsedInstrument;
+    auto* pattern = sequencer.getPatternToUI();
+    if (!pattern || (!erase && (instrument < 0 || instrument >= kTotalInstrumentsCount))) return;
+
+    int left = grid.actualTrack, right = left;
+    int top = grid.actualStep, bottom = top;
+    const int end = pattern->track[0].length;
+    if (isMultiSelection())
+    {
+        left = grid.selectStartTrack;
+        right = grid.selectEndTrack;
+        if (left > right) std::swap(left, right);
+        top = grid.selectColumn ? 0 : grid.selectStartStep;
+        bottom = grid.selectColumn ? end : grid.selectEndStep;
+        if (top > bottom) std::swap(top, bottom);
+    }
+    if (left < 0 || right >= kAllTracks || right >= grid.tracksCount ||
+        top < 0 || bottom > Sequencer::MAXSTEP || bottom > end) return;
+
+    bool changed = false;
+    for (int track = left; track <= right; ++track)
+    {
+        if (!erase && !isSampleTrack(track) && isSampleInstrument(instrument)) continue;
+        for (int row = top; row <= bottom; ++row)
+        {
+            auto& step = pattern->track[track].step[row];
+            if (erase)
+            {
+                if (step.note == Sequencer::STEP_NOTE_EMPTY && step.instrument == 0) continue;
+                // One undo for the entire selection, including instrument-only rows.
+                // CE closes open notes and preserves both FX, volume and micromove.
+                newFileManager.storePatternUndoRevision();
+                sequencer.setSelection(top, left, bottom, right);
+                sequencer.clearSelected(Sequencer::ELEMENTS_INSTRUMENTS);
+                newFileManager.setActualPatternStructChanged();
+                return;
+            }
+            // Empty notes can carry a routing instrument. Keep OFF/CUT/FAD commands intact.
+            if (step.note < Sequencer::STEP_NOTE_EMPTY || step.instrument == instrument) continue;
+            if (!changed) newFileManager.storePatternUndoRevision();
+            changed = true;
+            step.instrument = static_cast<uint8_t>(instrument);
+        }
+    }
+    if (changed) newFileManager.setActualPatternStructChanged();
+}
+
 static void functInstrument(uint8_t state)
 {
     if (mtPopups.isNoteKeyboardPopupActive())
@@ -2724,6 +3024,8 @@ static void functInstrument(uint8_t state)
 
     if (state == buttonPress)
     {
+        pickerDeleted = false;
+        PTE->instrumentPickerUsed = false;
         PTE->setStepButtonState(1, 1);
         if (PTE->editParam == cPatternEditor::EditNote)
         {
@@ -2766,20 +3068,27 @@ static void functInstrument(uint8_t state)
     {
         PTE->setStepButtonState(1, 0);
 
-        // powrot do nuty po wybraniu instrumentu
-        if (PTE->fillState == 0 && PTE->wasNotesEditBefore &&
-            mtPopups.getStepPopupState() != stepPopupNone &&
-            (PTE->patternViewMode == 0 || PTE->patternViewMode == 3))
-        {
+        const auto popup = mtPopups.getStepPopupState();
+        const bool picker = popup == stepPopupInstr || popup == stepPopupOnlyMidiInstr ||
+                            popup == stepPopupOnlySynthAndMidiInstr;
+        const bool returnToNotes = PTE->fillState == 0 &&
+                                   (pickerDeleted || picker || PTE->instrumentPickerUsed);
+        if (returnToNotes && !pickerDeleted && picker && PTE->instrumentPickerUsed)
+            commitPickedInstrument();
+        pickerDeleted = false;
+        PTE->cancelPopups();
+        if (returnToNotes) {
             PTE->wasNotesEditBefore = 0;
+            PTE->previousEditParam = cPatternEditor::EditInstr;
             PTE->editParam = cPatternEditor::EditNote;
             PTE->trackerPattern.selectedParam = 0;
-            display.refreshControl(PTE->patternControl);
-
+            PTE->changePatternViewMode(1);
+            PTE->showActualParamOnBar();
             PTE->focusOnPattern();
+            display.refreshControl(PTE->patternControl);
         }
+        PTE->instrumentPickerUsed = false;
 
-        PTE->cancelPopups();
         PTE->dontShowPopupsUntilButtonRelease = 0;
 
         sequencer.stopManualNotes();
@@ -2911,7 +3220,10 @@ static void functPattern(uint8_t state)
     }
     else if (state == buttonRelease && PTE->patternButtonReleaseActive)
     {
-        PTE->setPatternViewMode(0);
+        if (PTE->patternViewChanged == 0)
+            PTE->pnemTogglePatternView();
+        else
+            PTE->setPatternViewMode(0);
         if (sequencer.sequencialSwitch_GetNext() > 0)
         {
             sequencer.sequencialSwitch_SetReady();
@@ -3043,6 +3355,18 @@ static void functRecAction(uint8_t state)
 
 static void functInsertHome(uint8_t state)
 {
+    static bool resetGesture = false;
+    if (state == buttonPress) resetGesture = PTE->editTrackLoop;
+    if (resetGesture)
+    {
+        if (state == buttonPress)
+        {
+            sequencer.queueTrackLoopReset();
+            PTE->showLength(1);
+        }
+        if (state == buttonRelease) resetGesture = false;
+        return;
+    }
     if (PTE->fillState > 0)
     {
         return; // w fill wylaczony
@@ -3160,9 +3484,29 @@ static void functCopyPaste(uint8_t state)
 
 static void functDeleteBackspace(uint8_t state)
 {
+    if (state == buttonPress) ignorePickerDeleteHold = false;
+    if (state == buttonHold && ignorePickerDeleteHold) return;
+
     if (PTE->fillState > 0)
     {
         return; // w fill wylaczony
+    }
+
+    if (PTE->editParam == cPatternEditor::EditInstr &&
+        PTE->buttons->isButtonPressed(interfaceButtonInstr))
+    {
+        if (state != buttonPress) return;
+        ignorePickerDeleteHold = true;
+        if (PTE->buttons->isButtonPressed(interfaceButtonShift) ||
+            PTE->buttons->isButtonPressed(interfaceButtonPattern)) return;
+        if (pickerDeleted || (PTE->editMode != 1 && !sequencer.isRec())) return;
+        pickerDeleted = true;
+        PTE->instrumentPickerUsed = false;
+        PTE->setStepButtonState(1, 0);
+        commitPickedInstrument(true);
+        PTE->cancelPopups();
+        PTE->refreshPattern();
+        return;
     }
 
     if (state == buttonPress || state == buttonHold)
@@ -3420,6 +3764,8 @@ static void functChangePatternLength(uint8_t state)
     {
         if (PTE->selectedPlace == 1)
         {
+            PTE->editTrackLoop = false;
+            PTE->showLength(1);
             PTE->focusOnPattern();
         }
     }
@@ -3438,6 +3784,8 @@ static void functChangePatternEditStep(uint8_t state)
     {
         if (PTE->selectedPlace == 2)
         {
+            editingTrackSpeed = false;
+            PTE->showStep();
             PTE->focusOnPattern();
         }
     }
@@ -4233,6 +4581,13 @@ void cPatternEditor::loadPatternsStatus()
     }
 }
 
+static uint8_t beatSliceHighlightLevel()
+{
+    const int background = mtConfig.values.padsLightBack;
+    const int foreground = mtConfig.values.padsLightFront;
+    return background + (foreground - background) / 4;
+}
+
 void cPatternEditor::lightUpPadBoard()
 {
     padsBacklight.clearGlobalPads(1, 1, 0);
@@ -4280,7 +4635,48 @@ void cPatternEditor::lightUpPadBoard()
 
     //--------------------------------------------
 
-    if (editMode > 0 || sequencer.isRec())
+    const int instrument = mtProject.values.lastUsedInstrument;
+    const bool isBeatSlice = isSampleInstrument(instrument) &&
+                             mtProject.instrument[instrument].playMode == playModeBeatSlice;
+    const int padCount = isBeatSlice ? std::min<int>(interfacePadsCount, mtProject.instrument[instrument].sliceNumber)
+                                     : int(interfacePadsCount);
+    bool guide = false;
+#if defined(PLATFORM_IMX) && !defined(TRACKER_MINI)
+    guide = !mtConfig.general.rootGuideOff && editParam == EditNote && !fillState &&
+            !keyboardManager.getState() && mtPopups.getStepPopupState() == stepPopupNone &&
+            !mtPopups.isNoteKeyboardPopupActive();
+#endif
+    if (guide || (isBeatSlice && editMode > 0 && editParam == EditNote))
+    {
+        for (int pad = 0; pad < padCount; ++pad)
+        {
+            const bool root = guide && mtPadBoard.getNoteFromPad(pad, isBeatSlice) % 12 ==
+                                       mtProject.values.padBoardRootNote % 12;
+            if (isBeatSlice && editMode > 0)
+            {
+                const auto level = (!guide || root) ? mtConfig.values.padsLightBack
+                                                    : mtConfig.values.padsLightBackDim;
+                padsBacklight.setBackLayer(1, level, pad);
+            }
+            else if (root)
+                padsBacklight.setBackLayer(1, !isBeatSlice && mtProject.values.padBoardScale == 0
+                    ? std::max<int>(2, mtConfig.values.padsLightBackDim) : mtConfig.values.padsLightBackDim, pad);
+            else if (guide && !isBeatSlice && mtProject.values.padBoardScale == 0)
+            {
+                const int degree = (mtPadBoard.getNoteFromPad(pad, false) % 12 + 12 -
+                                    mtProject.values.padBoardRootNote % 12) % 12;
+                // Major degrees relative to the selected root, below the root guide brightness.
+                const int level = std::max<int>(1, mtConfig.values.padsLightBackDim / 2);
+                if ((0xAB4u & (1u << degree)) && level > 0)
+                    padsBacklight.setBackLayer(1, level, pad);
+            }
+        }
+    }
+
+    const bool playback = sequencer.isPlay() && editParam == EditNote && !fillState &&
+                          !keyboardManager.getState() && mtPopups.getStepPopupState() == stepPopupNone &&
+                          !mtPopups.isNoteKeyboardPopupActive();
+    if (editMode > 0 && !playback)
     {
         Sequencer::strPattern* seq = sequencer.getPatternToUI();
 
@@ -4291,29 +4687,13 @@ void cPatternEditor::lightUpPadBoard()
         {
             case EditNote:
             {
-                bool isBeatSlice =
-                  mtProject.values.lastUsedInstrument < kSampleInstrumentsCount &&
-                  mtProject.instrument[mtProject.values.lastUsedInstrument].playMode ==
-                    playModeBeatSlice;
-
-                if (isBeatSlice)
-                {
-                    for (uint8_t pad = 0;
-                         pad <
-                         mtProject.instrument[mtProject.values.lastUsedInstrument].sliceNumber;
-                         pad++)
-                    {
-                        padsBacklight.setBackLayer(1, mtConfig.values.padsLightBack, pad);
-                    }
-                }
-
                 if (show_note < 0)
                     break;
 
                 if (isBeatSlice)
                 {
                     padsBacklight.setFrontLayer(1,
-                                                mtConfig.values.padsLightFront,
+                                                beatSliceHighlightLevel(),
                                                 padToBeatNoteConverter.getPadForNote(show_note));
                 }
                 else
@@ -4358,7 +4738,10 @@ void cPatternEditor::lightUpPadBoard()
                 {
                     Sequencer::strPattern::strTrack::strStep& tempStep =
                       seq->track[trackerPattern.actualTrack].step[trackerPattern.actualStep];
-                    int8_t val = (editParam == EditFx1) ? tempStep.micromove : tempStep.volume;
+                    int val = (editParam == EditFx1) ? tempStep.micromove : tempStep.volume;
+                    if (editParam == EditFx1 && Sequencer::hasMicroMove(val)) {
+                        val = clamp<int>(Sequencer::microMoveValue(val), -50, 50) + 50;
+                    } else if (editParam == EditFx1) break;
                     if (val >= 0 && val <= 100)
                     {
                         show_fx = roundf(map<float>((float)val, 0.0f, 100.0f, 0.0f, 47.0f));
@@ -4437,43 +4820,49 @@ void cPatternEditor::lightUpPadBoard()
         Sequencer::strPattern* seq = sequencer.getPatternToUI();
         bool patternMode = (mtConfig.general.padPreviewInPatternEdit == padPreviewModePattern);
 
-        for (int track = patternMode ? 0 : trackerPattern.actualTrack;
-             track < (patternMode ? getProjectMaxTracks() : trackerPattern.actualTrack + 1);
-             track++)
+        // Stopped: keep the common cursor row. Playback: follow each track
+        // separately or use the actual post-FX note/chord dispatch snapshot.
+        const bool triggered = playback && pnem::option(pnem::kPlayingNotes);
+        // Collect all visible pitches first. Each pad is resolved once even when
+        // several tracks play overlapping chords. Preserve duplicate pad mappings.
+        uint32_t pitches[4] = {};
+        const int lastTrack = patternMode ? getProjectMaxTracks()
+                                          : std::min<int>(kAllTracks, trackerPattern.actualTrack + 1);
+        for (int track = patternMode ? 0 : trackerPattern.actualTrack; track < lastTrack; ++track)
         {
-            int8_t show_note = seq->track[track].step[trackerPattern.actualStep].note;
-
-            if (show_note < 0)
-            {
+            const uint32_t voice = triggered ? sequencer.triggeredPads(track) : 0;
+            const int row = playback && !triggered ? sequencer.displayedTrackStep(track)
+                                                   : trackerPattern.actualStep;
+            if (!triggered && unsigned(row) >= sizeof(seq->track[track].step) / sizeof(seq->track[track].step[0]))
                 continue;
-            }
-
-            switch (editParam)
+            const int base = triggered ? int(voice & 255u) : int(seq->track[track].step[row].note);
+            if (base < 0) continue;
+            if (editParam == EditNote)
             {
-                case EditNote:
-
-                    if (mtPadBoard.countPadsWithNote(show_note, padsTempData))
-                    {
-                        for (uint8_t i = 0; i < 48; i++)
-                        {
-                            if (padsTempData[i])
-                            {
-                                padsBacklight.setBackLayer(1, mtConfig.values.padsLightBack, i);
-                            }
-                        }
-                    }
-
-                    break;
-                case EditInstr:
-                    int8_t show_instr =
-                      seq->track[track].step[trackerPattern.actualStep].instrument;
-
-                    if (show_instr >= 0 && show_instr <= 47)
-                    {
-                        padsBacklight.setBackLayer(1, mtConfig.values.padsLightBack, show_instr);
-                    }
-
-                    break;
+                const uint32_t mask = triggered ? (voice >> 8) & 0x7fffu : 1u;
+                const unsigned word = unsigned(base) >> 5;
+                const unsigned shift = unsigned(base) & 31u;
+                if (word >= 4) continue;
+                pitches[word] |= mask << shift;
+                if (shift > 17 && word < 3) pitches[word + 1] |= mask >> (32 - shift);
+            }
+            else if (editParam == EditInstr)
+            {
+                const int instrument = seq->track[track].step[row].instrument;
+                if (instrument >= 0 && instrument < 48)
+                    padsBacklight.setBackLayer(1, mtConfig.values.padsLightBack, instrument);
+            }
+        }
+        if (pitches[0] | pitches[1] | pitches[2] | pitches[3])
+        {
+            const bool slices = isBeatSlice && (guide || playback);
+            const int count = slices ? padCount : int(interfacePadsCount);
+            for (int pad = 0; pad < count; ++pad)
+            {
+                const unsigned note = slices ? FIRST_BEAT_SLICE_NOTE + pad
+                                             : mtPadBoard.getNoteFromPad(pad, false);
+                if (note < 128 && (pitches[note >> 5] & (1u << (note & 31u))))
+                    padsBacklight.setBackLayer(1, mtConfig.values.padsLightBack, pad);
             }
         }
     }
@@ -4523,9 +4912,8 @@ static void functMiniMiddle(uint8_t state)
         case cPatternEditor::EditNote: // nuta
         {
             // xxx niedorobione
-            bool isBeatSlice = mtProject.values.lastUsedInstrument < kSampleInstrumentsCount &&
-                               mtProject.instrument[mtProject.values.lastUsedInstrument].playMode ==
-                                 playModeBeatSlice;
+            bool isBeatSlice = (isSampleInstrument(mtProject.values.lastUsedInstrument) &&
+                   mtProject.instrument[mtProject.values.lastUsedInstrument].playMode == playModeBeatSlice);
             uint8_t noteFromPad = isBeatSlice
                                     ? /*padToBeatNoteConverter.getNoteFromPad(pad)*/ mtProject
                                         .values.lastUsedNote // <<<< tu moze byc zle
@@ -4646,6 +5034,19 @@ static void setSelectionFxTypeFromPad(uint8_t fxIndex, uint8_t pad)
 static void functPads(uint8_t pad, uint8_t state, int16_t velo)
 {
     (void)velo;
+    if (pad < 48 && state == buttonRelease && (PTE->instrumentPickerPads & (uint64_t(1) << pad))) {
+        PTE->previewInstrumentPad(pad, state);
+        padsBacklight.setFrontLayer(0, 0, pad);
+        return;
+    }
+    if (pad < 48 && state == buttonPress && PTE->fillState == 0 &&
+        PTE->buttons->isButtonPressed(interfaceButtonInstr) &&
+        !PTE->buttons->isButtonPressed(interfaceButtonPattern)) {
+        PTE->showInstrumentPopup();
+        mtPopups.setStepPopupValue(pad);
+        PTE->previewInstrumentPad(pad, state);
+        return;
+    }
 
     if (PTE->keyboardManager.getState())
     {
@@ -4687,7 +5088,10 @@ static void functPads(uint8_t pad, uint8_t state, int16_t velo)
     }
     else if (state == buttonPress)
     {
-        padsBacklight.setFrontLayer(1, mtConfig.values.padsLightFront, pad);
+        const int instrument = mtProject.values.lastUsedInstrument;
+        const bool beatSliceNote = PTE->editParam == cPatternEditor::EditNote &&
+            isSampleInstrument(instrument) && mtProject.instrument[instrument].playMode == playModeBeatSlice;
+        padsBacklight.setFrontLayer(1, beatSliceNote ? beatSliceHighlightLevel() : mtConfig.values.padsLightFront, pad);
     }
     else
     {
@@ -4700,8 +5104,8 @@ static void functPads(uint8_t pad, uint8_t state, int16_t velo)
         sendSelection();
 
         bool isBeatSlice =
-          mtProject.values.lastUsedInstrument < kSampleInstrumentsCount &&
-          mtProject.instrument[mtProject.values.lastUsedInstrument].playMode == playModeBeatSlice;
+          (isSampleInstrument(mtProject.values.lastUsedInstrument) &&
+                   mtProject.instrument[mtProject.values.lastUsedInstrument].playMode == playModeBeatSlice);
 
         uint8_t noteToPlay = mtPadBoard.getNoteFromPad(pad, isBeatSlice);
 
@@ -4748,9 +5152,8 @@ static void functPads(uint8_t pad, uint8_t state, int16_t velo)
             case cPatternEditor::EditNote: // nuta
             {
                 bool isBeatSlice =
-                  mtProject.values.lastUsedInstrument < kSampleInstrumentsCount &&
-                  mtProject.instrument[mtProject.values.lastUsedInstrument].playMode ==
-                    playModeBeatSlice;
+                  (isSampleInstrument(mtProject.values.lastUsedInstrument) &&
+                   mtProject.instrument[mtProject.values.lastUsedInstrument].playMode == playModeBeatSlice);
                 uint8_t noteFromPad = mtPadBoard.getNoteFromPad(pad, isBeatSlice);
                 if (sequencer.isRec())
                 {
@@ -4991,6 +5394,8 @@ void cPatternEditor::showInstrumentPopup()
     {
         mtPopups.showStepPopup(stepPopupInstr, mtProject.values.lastUsedInstrument);
     }
+    // The shared popup clears Delete. Restore only this Pattern shortcut.
+    ip->setButtonObj(interfaceButtonDelete, functDeleteBackspace);
 }
 
 void cPatternEditor::showFx1Popup()
@@ -5077,6 +5482,41 @@ void cPatternEditor::unfocusPattern()
 // ##############################################################################################
 // ###############################                              #################################
 // ##############################################################################################
+// PNEM: Track wrap: Left on the first track goes to the last, Right on the last to the first; the
+// view follows (the last 4 or 8 tracks, or the first). As a plain arrow does, it ends a selection.
+bool cPatternEditor::pnemWrapTrack(bool right)
+{
+    const int edge = right ? getProjectMaxTracks() - 1 : 0; // Max tracks (CE 1.1)
+    if (!pnem::option(pnem::kTrackWrap) || trackerPattern.actualTrack != edge)
+    {
+        return false;
+    }
+
+    trackerPattern.actualTrack = right ? 0 : getProjectMaxTracks() - 1;
+    focusOnActual();
+    if (editMode || sequencer.isStop())
+    {
+        trackerPattern.selectState = 1;
+        trackerPattern.selectColumn = 0;
+        isSelectingNow = 0;
+    }
+
+    showFxInfo();
+    lightUpPadBoard();
+    display.refreshControl(patternControl);
+    return true;
+}
+
+void cPatternEditor::pnemTogglePatternView()
+{
+    patternViewMode = patternViewMode == 0 ? kPnemEightTrackColumns : 0;
+    selectedParams[0] = 0;
+    selectedParams[1] = 0;
+    focusOnActual();
+    display.setControlValue(patternControl, patternViewMode);
+    display.refreshControl(patternControl);
+}
+
 void cPatternEditor::setPatternViewMode(uint8_t param)
 {
     if (param == 0) // wroc do starego widoku domyslnego
@@ -5202,7 +5642,7 @@ void cPatternEditor::setActionButtonPage1Funct()
         ip->setButtonObj(interfaceButton4, buttonPress, functPreview);
     }
 
-    ip->setButtonObj(interfaceButton7, buttonPress, functNextActionButtonPage);
+    ip->setButtonObj(interfaceButton7, functMore);
 }
 
 // druga strona akcji
@@ -5224,7 +5664,7 @@ void cPatternEditor::setActionButtonPage2Funct()
     {
     }
 
-    ip->setButtonObj(interfaceButton7, buttonPress, functNextActionButtonPage);
+    ip->setButtonObj(interfaceButton7, functMore);
 }
 
 // third buttons page
@@ -5235,7 +5675,7 @@ void cPatternEditor::setActionButtonPage3Funct()
     ip->setButtonObj(interfaceButton0, buttonPress, functNamePattern);
     ip->setButtonObj(interfaceButton1, buttonPress, functNameTrack);
 
-    ip->setButtonObj(interfaceButton7, buttonPress, functNextActionButtonPage);
+    ip->setButtonObj(interfaceButton7, functMore);
 }
 
 // odsiwez przypisanie akcji oraz grafike przyciskow pod ekranem
@@ -5287,8 +5727,19 @@ uint8_t cPatternEditor::getPreviousUsedFxValue()
     return previousFxValue;
 }
 
-static void functNextActionButtonPage()
+static void functMore(uint8_t state)
 {
+    if (state == buttonRelease)
+    {
+        const bool tap = moreGesture == MoreGesture::Pressed;
+        moreGesture = MoreGesture::Idle;
+        if (tap)
+            functNextActionButtonPage();
+        return;
+    }
+    if (state != buttonPress)
+        return;
+    moreGesture = MoreGesture::Idle;
     bool anyPushed = false;
     for (uint8_t button = interfaceButton0; button < interfaceButton7; button++)
     {
@@ -5303,6 +5754,11 @@ static void functNextActionButtonPage()
         return;
     }
 
+    moreGesture = MoreGesture::Pressed;
+}
+
+static void functNextActionButtonPage()
+{
     PTE->actualActionButtonsPage++;
     if (PTE->actualActionButtonsPage > PTE->actionButtonsPagesCount - 1)
     {

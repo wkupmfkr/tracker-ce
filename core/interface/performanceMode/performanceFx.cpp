@@ -6,6 +6,7 @@
 #include "performanceFx.h"
 
 #include "performanceEngine.h"
+#include "perfMidiCc.h" // PNEM: MIDI CC A-F as Performance columns
 
 // INSTRUKCJA DODAWANIA FXa
 // 1. Dodaj odpowiednią pozycje enuma w odpowiednim jego miejscu
@@ -72,9 +73,19 @@ enum
     mtPerfSynth3Macro5,
     mtPerfSynth3Macro6,
 #endif
+    mtPerfScene, // PNEM: Performance scenes (on the Plus 46, as on 1.2.0)
+    mtPerfMidiCcA, // PNEM: MIDI CC A-F as Performance columns (on the Plus 47-52)
+    mtPerfMidiCcB,
+    mtPerfMidiCcC,
+    mtPerfMidiCcD,
+    mtPerfMidiCcE,
+    mtPerfMidiCcF,
+    mtPerfDirect, // appended so existing saved IDs never move
     //--- dodwac efekty powyzej /\ ---
     performanceFxesCount
 };
+
+extern const uint8_t performanceSceneFxId = mtPerfScene; // PNEM: Performance scenes
 
 cPerformEngine performance(performanceFxesCount, performanceDataSource, performanceDataSourceCount);
 
@@ -338,7 +349,7 @@ cPerformFx sampleEndPerfFx(mtPerfSampleEnd,
 //########## SYNTH STUFF #############################################################
 
 #ifdef FEATURE_SYNTH
-const fxSetup synthFxSetup = { .min = -100, .max = 100, .isGlobalFx = true };
+constexpr fxSetup synthFxSetup = { .min = -100, .max = 100, .isGlobalFx = true, .acceptsGlobalCC = true };
 
 cPerformFx synth1ReverbSend(
   mtPerfSynth1ReverbSend,
@@ -822,3 +833,71 @@ cPerformFx patternLengthPerfFx(mtPerfPatternLength,
 //##########  ########################################################################
 
 //##########  ########################################################################
+
+//########## PNEM: PERFORMANCE SCENE ##############################################################
+// The column's pads are Off and three scenes; cPerformEngine does the work (scenePadPressed ...).
+void sceneSet([[maybe_unused]] uint8_t track, [[maybe_unused]] int16_t value)
+{
+}
+void sceneClear([[maybe_unused]] uint8_t track)
+{
+}
+const char scenePerfLabels[4][5] = { "Off", "Sc 1", "Sc 2", "Sc 3" };
+const fxSetup sceneSetup = { 0, 3, &scenePerfLabels[0][0], 5, 0, 0, true };
+
+cPerformFx scenePerfFx(mtPerfScene, "Performance scene", sceneSet, sceneClear, &sceneSetup);
+
+//########## PNEM: MIDI CC A-F ####################################################################
+// The value of a pad is 1..128 for CC 0..127, so 0 stays "---" (off) as in every column. perfMidiCc
+// sends it to each affected track's MIDI instrument. The top row has a value of its own too: what
+// the parameter goes back to when the column goes off ("---": nothing is sent, as before).
+struct MidiCcPerfLabels
+{
+    char text[129][4];
+    constexpr MidiCcPerfLabels()
+      : text{}
+    {
+        text[0][0] = text[0][1] = text[0][2] = '-';
+        for (int v = 0; v < 128; v++)
+        {
+            char* t = text[v + 1];
+            int i = 0;
+            if (v >= 100)
+                t[i++] = (char)('0' + v / 100);
+            if (v >= 10)
+                t[i++] = (char)('0' + v / 10 % 10);
+            t[i] = (char)('0' + v % 10);
+        }
+    }
+};
+constexpr MidiCcPerfLabels midiCcPerfLabels{};
+constexpr fxSetup midiCcSetup = { .min = 0, .max = 128,
+                                  .alternativeValuesLabels = &midiCcPerfLabels.text[0][0],
+                                  .alternativeValuesLabelsLength = 4, .topRowIsValue = true };
+static_assert(midiCcSetup.topRowIsValue && !midiCcSetup.acceptsGlobalCC &&
+              !midiCcSetup.isGlobalFx && synthFxSetup.acceptsGlobalCC);
+
+template<uint8_t cc>
+void midiCcSet(uint8_t track, int16_t value)
+{
+    pnem::perfcc::set(track, cc, value);
+}
+template<uint8_t cc>
+void midiCcClear(uint8_t track)
+{
+    pnem::perfcc::clear(track, cc, performance.topRowValue(mtPerfMidiCcA + cc));
+}
+
+cPerformFx midiCcAPerfFx(mtPerfMidiCcA, "MIDI CC A", midiCcSet<0>, midiCcClear<0>, &midiCcSetup);
+cPerformFx midiCcBPerfFx(mtPerfMidiCcB, "MIDI CC B", midiCcSet<1>, midiCcClear<1>, &midiCcSetup);
+cPerformFx midiCcCPerfFx(mtPerfMidiCcC, "MIDI CC C", midiCcSet<2>, midiCcClear<2>, &midiCcSetup);
+cPerformFx midiCcDPerfFx(mtPerfMidiCcD, "MIDI CC D", midiCcSet<3>, midiCcClear<3>, &midiCcSetup);
+cPerformFx midiCcEPerfFx(mtPerfMidiCcE, "MIDI CC E", midiCcSet<4>, midiCcClear<4>, &midiCcSetup);
+cPerformFx midiCcFPerfFx(mtPerfMidiCcF, "MIDI CC F", midiCcSet<5>, midiCcClear<5>, &midiCcSetup);
+
+// Trkr41. Direct columns use their own destination, independent of tracks and other columns.
+extern const uint8_t performanceDirectFxId = mtPerfDirect;
+constexpr fxSetup directSetup = { .min = 0, .max = 128,
+    .alternativeValuesLabels = &midiCcPerfLabels.text[0][0], .alternativeValuesLabelsLength = 4,
+    .isGlobalFx = true, .topRowIsValue = true };
+cPerformFx directPerfFx(mtPerfDirect, "Direct CC", noneSet, noneClear, &directSetup);

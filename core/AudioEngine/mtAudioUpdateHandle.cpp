@@ -558,38 +558,34 @@ inline void playerEngine::handleUpdateRefreshWtPos()
         int32_t localWtPosisionMod =
           currentEnvelopeModification[envWtPos] *
           mtProject.instrument[currentInstrument_idx].sample.wavetableWindowNumber;
-        uint32_t localWtPos = 0;
+        const auto& wt = mtProject.instrument[currentInstrument_idx];
+        float base = 0;
 
         if (trackControlParameter[(int)controlType::performanceMode]
                                  [(int)parameterList::wavetablePosition])
         {
-            localWtPos = currentPerformanceValues.wavetablePosition;
+            base = currentPerformanceValues.wavetablePosition;
         }
         else if (trackControlParameter[(int)controlType::sequencerMode]
                                       [(int)parameterList::wavetablePosition] ||
                  trackControlParameter[(int)controlType::sequencerMode2]
                                       [(int)parameterList::wavetablePosition])
         {
-            localWtPos = currentSeqModValues.wavetablePosition;
+            base = currentSeqModValues.wavetablePosition;
         }
         else
         {
-            localWtPos = mtProject.instrument[currentInstrument_idx].wavetableCurrentWindow;
+            base = wt.wtBase();
         }
 
-        if ((int)(localWtPos + localWtPosisionMod) < 0)
-        {
-            localWtPos = 0;
-        }
-        else if ((int)(localWtPos + localWtPosisionMod) >
-                 (int)(mtProject.instrument[currentInstrument_idx].sample.wavetableWindowNumber -
-                       1))
-        {
-            localWtPos =
-              mtProject.instrument[currentInstrument_idx].sample.wavetableWindowNumber - 1;
-        }
+        float localWtPos;
+        if (wt.linearWT())
+            localWtPos = wt.wtClamp(base + currentEnvelopeModification[envWtPos]*wt.wtLast());
         else
-            localWtPos += localWtPosisionMod;
+        {
+            const int step = int(base)+localWtPosisionMod;
+            localWtPos = wt.wtClamp(float(step));
+        }
 
         for (int channel = 0; channel < (int)playMemPtr.size(); channel++)
         {

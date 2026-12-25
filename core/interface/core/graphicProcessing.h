@@ -31,7 +31,7 @@ class cGraphicProcessing
                          strZoomParams* zoom,
                          strTrackerSpectrum* spectrum,
                          strSampleMemory::Channel channel = strSampleMemory::Channel::kLeft,
-                         uint32_t wt_pos = 0);
+                         float wtPosition = 0);
     void processSpectrum(int16_t* address,
                          uint32_t length,
                          strZoomParams* zoom,

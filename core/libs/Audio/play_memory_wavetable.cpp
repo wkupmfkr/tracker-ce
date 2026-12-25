@@ -1,4 +1,5 @@
 #include "Audio.h"
+#include <type_traits>
 #include "play_memory.h"
 #include "utility/dspinst.h"
 
@@ -57,7 +58,7 @@ AUDIO_CORE_FLASH void AudioPlayMemory::playWavetable(uint8_t instrIdx, int8_t no
 
     currentWindow = wavetableWindowForceFlag
                       ? forcedWavetableWindow
-                      : mtProject.instrument[instrIdx].wavetableCurrentWindow;
+                      : mtProject.instrument[instrIdx].wtBase();
 
     constrainsInSamples.endPoint =
       wavetableWindowSize * mtProject.instrument[instrIdx].sample.wavetableWindowNumber;
@@ -97,7 +98,13 @@ AUDIO_CORE_FLASH audio_block_t* AudioPlayMemory::updateWavetable()
     {
         out = block->data;
 
-        waveTablePosition = wavetableWindowSize * currentWindow;
+        if (!wavetableWindowSize || length < wavetableWindowSize || !next)
+        {
+            release(block);
+            return nullptr;
+        }
+        const uint32_t whole = currentWindow > 0.f ? uint32_t(currentWindow) : 0u;
+        waveTablePosition = wavetableWindowSize * whole;
 
         uint32_t maxlength = length - length % wavetableWindowSize - wavetableWindowSize;
 
@@ -121,6 +128,18 @@ AUDIO_CORE_FLASH audio_block_t* AudioPlayMemory::updateWavetable()
 
         int16_t* in_interpolation = in + 1;
 
+        // Position is constant for this audio block. No second oscillator, tables,
+        // allocations or division. At integer Step positions retain CE's original loop.
+        const bool linear = mtProject.instrument[currentInstrIdx].linearWT();
+        const int32_t mixQ14 = (linear && waveTablePosition < maxlength)
+            ? int32_t((currentWindow - float(whole)) * 16384.f + .5f) : 0;
+        const int16_t* second = mixQ14 ? in + wavetableWindowSize : in;
+        const uint32_t mask = wavetableWindowSize - 1u;
+        auto morph = [&](int index) -> int32_t {
+            const int32_t a = in[index];
+            return a + (((second[index] - a) * mixQ14 + 8192) >> 14);
+        };
+
         // Fast path (not streamed, no glide): the playhead state lives in locals for the whole block and the
         // members are written back once, so the int16 stores through out cannot alias it. Same arithmetic as below.
         if (!constrainsInSamples.pitchSmoothing)
@@ -131,25 +150,61 @@ AUDIO_CORE_FLASH audio_block_t* AudioPlayMemory::updateWavetable()
             const uint32_t interpolationCondition = this->interpolationCondition;
             const uint16_t wavetableWindowSize = this->wavetableWindowSize;
 
-            for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++)
+            if (linear && (mixQ14 || enableInterpolation))
             {
-                currentSampelValue = *(in + iPitchCounter);
-                if (interpolationCondition)
-                    interpolationDif = 0;
-                else
-                    interpolationDif = (*(in_interpolation + iPitchCounter) - currentSampelValue);
-                *out++ = currentSampelValue +
-                         (int32_t)(((currentFractionPitchCounter >> 2) * interpolationDif) >> 14);
-                iPitchCounter += castPitchControl;
-                currentFractionPitchCounter += currentFractionPitchControl;
-                if (currentFractionPitchCounter >= MAX_16BIT)
+                // The next phase sample wraps within each individual window.
+                // Specialize outside the inner loop for whole and fractional positions.
+                auto render = [&](auto blend, auto interpolate) {
+                    for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++)
+                    {
+                        currentSampelValue = blend ? morph(iPitchCounter) : in[iPitchCounter];
+                        if (interpolate)
+                        {
+                            const int k = (iPitchCounter + 1u) & mask;
+                            interpolationDif = (blend ? morph(k) : in[k]) - currentSampelValue;
+                        }
+                        else interpolationDif = 0;
+                        *out++ = currentSampelValue +
+                            (((currentFractionPitchCounter >> 2) * interpolationDif) >> 14);
+                        iPitchCounter += castPitchControl;
+                        currentFractionPitchCounter += currentFractionPitchControl;
+                        if (currentFractionPitchCounter >= MAX_16BIT)
+                        {
+                            currentFractionPitchCounter -= MAX_16BIT;
+                            iPitchCounter++;
+                        }
+                        if (iPitchCounter >= wavetableWindowSize)
+                        {
+                            iPitchCounter -= wavetableWindowSize;
+                        }
+                    }
+                };
+                if (!mixQ14) render(std::false_type{}, std::true_type{});
+                else if (enableInterpolation) render(std::true_type{}, std::true_type{});
+                else render(std::true_type{}, std::false_type{});
+            }
+            else
+            {
+                for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++)
                 {
-                    currentFractionPitchCounter -= MAX_16BIT;
-                    iPitchCounter++;
-                }
-                if (iPitchCounter >= wavetableWindowSize)
-                {
-                    iPitchCounter -= wavetableWindowSize;
+                    currentSampelValue = *(in + iPitchCounter);
+                    if (interpolationCondition)
+                        interpolationDif = 0;
+                    else
+                        interpolationDif = (*(in_interpolation + iPitchCounter) - currentSampelValue);
+                    *out++ = currentSampelValue +
+                             (int32_t)(((currentFractionPitchCounter >> 2) * interpolationDif) >> 14);
+                    iPitchCounter += castPitchControl;
+                    currentFractionPitchCounter += currentFractionPitchControl;
+                    if (currentFractionPitchCounter >= MAX_16BIT)
+                    {
+                        currentFractionPitchCounter -= MAX_16BIT;
+                        iPitchCounter++;
+                    }
+                    if (iPitchCounter >= wavetableWindowSize)
+                    {
+                        iPitchCounter -= wavetableWindowSize;
+                    }
                 }
             }
 
@@ -188,12 +243,22 @@ AUDIO_CORE_FLASH audio_block_t* AudioPlayMemory::updateWavetable()
 
                 //***************************************************************************************
                 // poczatek przetwarzania pitchCountera
-                currentSampelValue = *(in + iPitchCounter);
-
-                if (interpolationCondition)
-                    interpolationDif = 0;
+                if (linear)
+                {
+                    currentSampelValue = mixQ14 ? morph(iPitchCounter) : in[iPitchCounter];
+                    const int k = (iPitchCounter + 1u) & mask;
+                    interpolationDif = enableInterpolation
+                        ? (mixQ14 ? morph(k) : in[k]) - currentSampelValue : 0;
+                }
                 else
-                    interpolationDif = (*(in_interpolation + iPitchCounter) - currentSampelValue);
+                {
+                    currentSampelValue = *(in + iPitchCounter);
+
+                    if (interpolationCondition)
+                        interpolationDif = 0;
+                    else
+                        interpolationDif = (*(in_interpolation + iPitchCounter) - currentSampelValue);
+                }
 
                 *out++ = currentSampelValue +
                          (int32_t)(((currentFractionPitchCounter >> 2) * interpolationDif) >> 14);

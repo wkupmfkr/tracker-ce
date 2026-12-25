@@ -146,7 +146,10 @@ AUDIO_CORE_RAM void AudioPlayMemory::update(void)
     }
 
     audio_block_t* block = nullptr;
-    switch (currentPlayMode)
+    if (cycleAuto && (currentPlayMode == playModeLoopForward ||
+                      currentPlayMode == playModeLoopBackward || currentPlayMode == playModePingpong))
+        block = updateCycleLoop();
+    else switch (currentPlayMode)
     {
         case playModeSingleShot: block = updateSingleShot(); break;
         case playModeLoopForward: block = updateLoopForward(); break;
@@ -268,6 +271,7 @@ uint8_t AudioPlayMemory::playForPrev(int16_t* addr, uint32_t len, uint8_t type)
     reverseDirectionFlag = 0;
     constrainsInSamples.pitchSmoothing = 0;
 
+    cycleAuto = false;
     currentPlayMode = playModeSingleShot;
 
     currentSampleLength = len;
@@ -372,6 +376,7 @@ uint8_t AudioPlayMemory::playForPrev(int16_t* addr, uint32_t len, uint8_t n, uin
     currentTune = 0;
     lastNote = -1;
     currentStartAddress = addr;
+    cycleAuto = false;
     currentPlayMode = playModeSingleShot;
     currentSampleLength = len;
     currentIsStreamed = false;
@@ -487,17 +492,11 @@ void AudioPlayMemory::stop(void)
     //	__enable_irq();
 }
 
-void AudioPlayMemory::setWavetableWindow(int16_t value)
+void AudioPlayMemory::setWavetableWindow(float value)
 {
-    if (mtProject.instrument[currentInstrIdx].playMode != playModeWavetable)
-        return;
-
-    if ((uint32_t)value >= mtProject.instrument[currentInstrIdx].sample.wavetableWindowNumber)
-        currentWindow = mtProject.instrument[currentInstrIdx].sample.wavetableWindowNumber - 1;
-    else if (value < 0)
-        currentWindow = 0;
-    else
-        currentWindow = value;
+    const auto& inst = mtProject.instrument[currentInstrIdx];
+    if (inst.playMode != playModeWavetable) return;
+    currentWindow = inst.wtClamp(value);
 }
 
 void AudioPlayMemory::setLP1(
@@ -896,7 +895,9 @@ void AudioPlayMemory::setGranularLoopMode(uint8_t type)
 
 void AudioPlayMemory::setTune(int8_t value, int8_t currentNote)
 {
-    value += mtProject.instrument[currentInstrIdx].tuneResample;
+    value = clamp<int>(int(value) + (cycleAuto ? 24 : mtProject.instrument[currentInstrIdx].tuneResample +
+                       mtProject.instrument[currentInstrIdx].sampleRootOffset()),
+                       MIN_NOTE - currentNote, (MAX_NOTE - 1) - currentNote);
 
     if ((currentNote + value) > (MAX_NOTE - 1))
         value = (MAX_NOTE - 1) - currentNote;
@@ -1005,13 +1006,11 @@ void AudioPlayMemory::clearWavetableWindowForceFlag()
 {
     wavetableWindowForceFlag = 0;
 }
-void AudioPlayMemory::setForcedWavetableWindow(uint32_t val)
+void AudioPlayMemory::setForcedWavetableWindow(float val)
 {
-    if (val >= mtProject.instrument[currentInstrIdx].sample.wavetableWindowNumber)
-        forcedWavetableWindow =
-          mtProject.instrument[currentInstrIdx].sample.wavetableWindowNumber - 1;
-    else
-        forcedWavetableWindow = val;
+    const auto& inst = mtProject.instrument[currentInstrIdx];
+    if (inst.playMode != playModeWavetable) return;
+    forcedWavetableWindow = inst.wtClamp(val);
 }
 
 void AudioPlayMemory::setGranularPosForceFlag()
@@ -1152,8 +1151,12 @@ void AudioPlayMemory::refreshStartParameters()
 
     currentGlide = glideForceFlag ? forcedGlide : mtProject.instrument[currentInstrIdx].glide;
 
+    const auto& cycleInst = mtProject.instrument[currentInstrIdx];
+    cycleAuto = cycleInst.cycleLoop() && cycleInst.cycleTuned() &&
+                !mtProject.sampleMemory[currentInstrIdx].isStreamed;
     currentTune = (tuneForceFlag ? forcedTune : mtProject.instrument[currentInstrIdx].tune) +
-                  mtProject.instrument[currentInstrIdx].tuneResample;
+                  (cycleAuto ? 24 : mtProject.instrument[currentInstrIdx].tuneResample +
+                       mtProject.instrument[currentInstrIdx].sampleRootOffset());
 
     currentFineTune =
       fineTuneForceFlag ? forcedFineTune : mtProject.instrument[currentInstrIdx].fineTune;

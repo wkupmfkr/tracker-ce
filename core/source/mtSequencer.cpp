@@ -1,8 +1,11 @@
+#include "pnemLive.h"
+#include "perfMidiCc.h"
 #include <algorithm>
 #include <numeric>
 
 #ifdef FEATURE_SYNTH
 #include "Synth.h"
+#include "midiInputMap.h"
 #endif
 #include "fileManager.h"
 #include "log.h"
@@ -10,6 +13,7 @@
 #include "mtSequencer.h"
 #include "mtStructs.h"
 #include "sampleRecorder/sampleRecorder.h"
+#include "songLoop.h"
 
 #include "configEditor/configEditor.h"
 #include "core/songTimer.h"
@@ -97,16 +101,19 @@ AUDIO_CORE_RAM void Sequencer::tick(float intervalSeconds)
     if (isSetInternalClock() || player.selectionMode)
     {
         // Integer clock, same ticks and offsets as the double accumulator it replaced (internalTickClock.h)
+        // PNEM: X FX: the tick period divided by the multiplier, from the tick an X plays on
         internalTickClock.advance(
           intervalSeconds,
           getCurrentTempo(),
           player.swing.isActive ? player.swing.getTempoCorrection() : 0.0f,
           [this]() { return getTimerPeriod_us(); },
-          [this](uint32_t offsetUs)
+          [this](uint32_t offsetUs, uint8_t x8)
           {
               midiSetClockSubBlockOffsetUs(offsetUs);
               tick_uStep();
-          });
+              tempoMultiplierClock(x8);
+          },
+          [this]() { return player.tempoMultiplier.x8; });
     }
     else
     {
@@ -125,7 +132,7 @@ AUDIO_CORE_RAM void Sequencer::tick(float intervalSeconds)
         {
             for (int tick = 0; tick < nanoTicksInClockPulse; tick++)
             {
-                tick_uStep();
+                tickExternalTempo();
             }
             externalClocksToPlay--;
         }
@@ -235,10 +242,25 @@ AUDIO_CORE_RAM void Sequencer::tick_uStep(void)
     {
         timerTicks++;
 
-        if (timerTicks % 12 == 1)
+        const bool masterTick = timerTicks % 12 == 1;
+        if (masterTick)
         {
+            if (applyRatesPending || (speedClockActive && (player.selectionMode || player.performanceMode)))
+                applyTrackRates();
             inc_uStepGlobal();
-            for (int trackIdx = 0; trackIdx < kAllTracks; trackIdx++)
+            if (!player.isPlay) return;
+            processTransportMicrostep();
+        }
+        if (speedClockActive)
+        {
+            // Integer nano-tick divisors give exact 1/4, 1/2, 3/4, 1, 3/2, 2 and 4 rates.
+            processScaledTrackTick();
+            if (masterTick)
+                for (int trackIdx = 0; trackIdx < kAllTracks; ++trackIdx) inc_uStep(trackIdx);
+        }
+        else if (masterTick)
+        {
+            for (int trackIdx = 0; trackIdx < kAllTracks; ++trackIdx)
             {
                 play_microStep(trackIdx);
                 inc_uStep(trackIdx);
@@ -247,18 +269,10 @@ AUDIO_CORE_RAM void Sequencer::tick_uStep(void)
     }
 }
 
-AUDIO_CORE_RAM void Sequencer::play_microStep(int row)
+void Sequencer::processTransportMicrostep()
 {
-    assert(row < kAllTracks);
-
-    strPattern::strTrack& patternRow = currentPattern->track[row];
-    strPlayer::strPlayerTrack& playerRow = player.track[row];
-
-    strPlayer::strPlayerTrack::strSendStep& stepToSend = player.track[row].stepToSend;
-    strPlayer::strPlayerTrack::strSendStep& stepSent = player.track[row].stepSent;
-
-    bool forceFirstRollWhenNoNote = 0; // potrzebne jak rolka wchodzi jako efekt bez nuty
-
+    const int row = 0;
+    const auto& playerRow = player.track[0];
     if (row == 0 && playerRow.uStep == 1 && isRec())
     {
         if (isMetronomeActive() &&
@@ -271,107 +285,47 @@ AUDIO_CORE_RAM void Sequencer::play_microStep(int row)
             engine.makeMetronomeTick(0);
         }
     }
-
-    if (playerRow.uStep == 1)
-    {
-        memcpy((uint8_t*)&stepToSend,
-               (uint8_t*)&patternRow.step[playerRow.actual_pos],
-               sizeof(strPattern::strTrack::strStep));
-
-        if (isCustomPlayMode(row))
-        {
-            if (playerRow.custom_fx)
-            {
-                if (stepToSend.fx[0].type == fx.FX_TYPE_NONE)
-                {
-                    stepToSend.fx[0].type = playerRow.custom_fx;
-                    stepToSend.fx[0].value = playerRow.custom_fx_value;
-                }
-                else if (stepToSend.fx[1].type == fx.FX_TYPE_NONE)
-                {
-                    stepToSend.fx[1].type = playerRow.custom_fx;
-                    stepToSend.fx[1].value = playerRow.custom_fx_value;
-                }
-            }
-        }
-
-        //		playerRow.micromove.isActive = 0;
-        playerRow.cancelStep = 0;
-    }
-
-    //	******************************************************************************
-    // 	odliczamy odpaloną nutę i stepa, step może zawierać kilka nut
-    //	******************************************************************************
-
-    if (playerRow.stepOpen)
-    {
-        playerRow.stepTimer++;
-
-        //
-        // wyłączamy nutę jeśli się skończyła
-        //
-
-        if ((playerRow.stepTimer >= playerRow.stepLength))
-        {
-
-            playerRow.stepOpen = 0;
-            playerRow.roll.reset();
-        }
-    }
-    if (playerRow.noteOpen)
-    {
-        playerRow.noteTimer++;
-        int instrument = playerRow.stepSent.instrument;
-        if ((playerRow.noteLength != -1 && playerRow.noteTimer >= playerRow.noteLength) ||
-            (isTrackEngineMuted(row) &&
-             (isMidiInstrument(instrument) || isSynthInstrument(instrument))))
-        {
-            sendNoteOff(row, &playerRow.stepSent);
-            playerRow.noteOpen = 0;
-        }
-    }
-
-    //	**************************
-    // 	wysyłamy zegar
-    //	**************************
-
     if ((playerRow.uStep > 0) && player.isPlay && row == 0 &&
         (!player.selectionMode || player.selectionModeLooped))
     {
         if (((playerRow.uStep - 1) % 8) == 0)
-            sendMidiClock();
+        {
+            // PNEM: X FX: track 1's clock while no X left 1; tempoMultiplierClock's after that
+            if (!player.tempoMultiplier.ownClock)
+            {
+                sendMidiClock();
+                player.tempoMultiplier.clockPhase = 0;
+            }
+        }
     }
-
     // jeśli zbliżamy się do końca patternu, zażądaj ładowania kolejnego patternu
     // Match switchRowStep(): endOfPattern is decided on row == kAllTracks - 1 using
     // actual_pos_absolute (or actual_pos in selectionModeLooped) and the effective
     // track/performance length. Scale lead time to ~200 ms for high BPMs.
-    if (playerRow.uStep == 1 && player.isPlay && row == kAllTracks - 1)
+    if (playerRow.uStep == 1 && player.isPlay)
     {
         uint8_t effectiveTrackLength = currentPattern->track[0].length;
-        if (player.performanceMode && isPerformanceTrack(row))
+        if (player.performanceMode && isPerformanceTrack(kAllTracks - 1))
         {
-            effectiveTrackLength = player.performance.trackLength[row];
+            effectiveTrackLength = player.performance.trackLength[kAllTracks - 1];
         }
         if (player.performance.patternLength > -1)
         {
             effectiveTrackLength = player.performance.patternLength;
         }
-
         // stepPeriodMs = 15000 / BPM  =>  200 / stepPeriodMs = BPM * (200 / 15000).
         static constexpr float kPreloadLookaheadMs = 200.0f;
         static constexpr float kStepsPerMsFactor = kPreloadLookaheadMs / 15000.0f;
-        int lookaheadSteps = 1 + static_cast<int>(getCurrentTempo() * kStepsPerMsFactor);
-
+        int lookaheadSteps = 1 + static_cast<int>(getCurrentTempo() * (player.tempoMultiplier.x8 / 8.f) * kStepsPerMsFactor);
         int remainingSteps;
         if (player.selectionModeLooped)
         {
             int lastPos = std::min<int>(player.loopSelection.lastStep, effectiveTrackLength);
-            remainingSteps = lastPos - playerRow.actual_pos;
+            remainingSteps = lastPos - player.track[kAllTracks - 1].actual_pos;
         }
         else
         {
-            remainingSteps = effectiveTrackLength - playerRow.actual_pos_absolute;
+            remainingSteps = effectiveTrackLength - player.track[kAllTracks - 1].actual_pos_absolute;
         }
 
         if (remainingSteps < lookaheadSteps)
@@ -401,6 +355,123 @@ AUDIO_CORE_RAM void Sequencer::play_microStep(int row)
         }
     }
 
+}
+
+AUDIO_CORE_FLASH void Sequencer::play_microStep(int row, int earlyStep)
+{
+    assert(row < kAllTracks);
+
+    strPattern::strTrack& patternRow = currentPattern->track[row];
+    strPlayer::strPlayerTrack& playerRow = player.track[row];
+
+    strPlayer::strPlayerTrack::strSendStep& stepToSend = player.track[row].stepToSend;
+    strPlayer::strPlayerTrack::strSendStep& stepSent = player.track[row].stepSent;
+
+    const bool early = earlyStep >= 0;
+    const int sourceStep = early ? earlyStep : soundingStep(row);
+    bool beginStep = early || playerRow.uStep == 1;
+    if (!early && playerRow.uStep == 1) {
+        if (anticipatedStep[row] == sourceStep + 1)
+        {
+            beginStep = false;
+            // A negative micro-move anticipates the note, never the master clock.
+            if (playerRow.isActive && !playerRow.cancelStep && !isTrackEngineMuted(row))
+            {
+                for (int i = kStepFxSlots - 1; i >= 0; --i)
+                {
+                    const auto& pending = patternRow.step[sourceStep].fx[i];
+                    if (pending.type == fx.FX_TYPE_TEMPO_MULTIPLIER)
+                    {
+                        player.tempoMultiplier.set(pending.value);
+                        if (player.tempoMultiplier.x8 != 8) player.tempoMultiplier.ownClock = true;
+                    }
+                }
+            }
+        }
+        anticipatedStep[row] = 0;
+    }
+
+    bool forceFirstRollWhenNoNote = 0; // potrzebne jak rolka wchodzi jako efekt bez nuty
+
+
+
+    if (beginStep)
+    {
+        memcpy((uint8_t*)&stepToSend,
+               (uint8_t*)&patternRow.step[sourceStep],
+               sizeof(strPattern::strTrack::strStep));
+
+        if (isCustomPlayMode(row))
+        {
+            if (playerRow.custom_fx)
+            {
+                if (stepToSend.fx[0].type == fx.FX_TYPE_NONE)
+                {
+                    stepToSend.fx[0].type = playerRow.custom_fx;
+                    stepToSend.fx[0].value = playerRow.custom_fx_value;
+                }
+                else if (stepToSend.fx[1].type == fx.FX_TYPE_NONE)
+                {
+                    stepToSend.fx[1].type = playerRow.custom_fx;
+                    stepToSend.fx[1].value = playerRow.custom_fx_value;
+                }
+            }
+        }
+
+        //		playerRow.micromove.isActive = 0;
+        playerRow.cancelStep = 0;
+        if (stepToSend.micromove < -1) playerRow.micromove.reset();
+    }
+
+    //	******************************************************************************
+    // 	odliczamy odpaloną nutę i stepa, step może zawierać kilka nut
+    //	******************************************************************************
+
+    if (!early) {
+    if (playerRow.stepOpen)
+    {
+        playerRow.stepTimer++;
+
+        //
+        // wyłączamy nutę jeśli się skończyła
+        //
+
+        if ((playerRow.stepTimer >= playerRow.stepLength))
+        {
+
+            playerRow.stepOpen = 0;
+            playerRow.roll.reset();
+        }
+    }
+    if (playerRow.noteOpen)
+    {
+        playerRow.noteTimer++;
+        int instrument = playerRow.stepSent.instrument;
+        if ((playerRow.noteLength != -1 && playerRow.noteTimer >= playerRow.noteLength) ||
+            (isTrackEngineMuted(row) &&
+             (isMidiInstrument(instrument) || isSynthInstrument(instrument))))
+        {
+            sendNoteOff(row, &playerRow.stepSent);
+            playerRow.noteOpen = 0;
+#ifdef FEATURE_SYNTH
+            if (playerRow.noteSource >= midiInputMap::kFirstSource)
+            {
+                playerRow.recOpen = 0;
+                playerRow.noteSource = -1;
+            }
+#endif
+        }
+    }
+
+    //	**************************
+    // 	wysyłamy zegar
+    //	**************************
+
+
+
+    // jeśli ostatni step, zażądaj ładowania kolejnego patternu
+
+
     if (playerRow.micromove.isActive)
     {
         playerRow.micromove.timer++;
@@ -410,6 +481,8 @@ AUDIO_CORE_RAM void Sequencer::play_microStep(int row)
     {
         playerRow.arp.timer++;
     }
+
+    } // timers advance once, never during look-ahead dispatch
 
     // ************************************
     // 			jesli zmutowany albo nieaktywny(playSelection)
@@ -430,7 +503,7 @@ AUDIO_CORE_RAM void Sequencer::play_microStep(int row)
     int16_t randomisedValue = -1;
     int16_t gateLength = -1;
 
-    if (playerRow.uStep == 1)
+    if (beginStep)
     {
 
         if (stepToSend.fx[0].type == fx.FX_TYPE_RANDOM_VALUE)
@@ -490,7 +563,7 @@ AUDIO_CORE_RAM void Sequencer::play_microStep(int row)
         {
             if (isMidiInstrument(stepToSend.instrument))
             {
-                if (getInstrumentMidiOffset(stepToSend.instrument) != 0)
+                if (stepToSend.micromove >= -1 && getInstrumentMidiOffset(stepToSend.instrument) != 0)
                 {
                     offsetValue =
                       map(getInstrumentMidiOffset(stepToSend.instrument) + 1, 0, 100, 1, 46);
@@ -560,6 +633,7 @@ AUDIO_CORE_RAM void Sequencer::play_microStep(int row)
                     killFxOnSlot(row, fxIndex);
                     atLeastOneFx = 1;
 
+                    if (stepToSend.micromove < -1) break;
                     uint16_t micromoveVal = map(_fx.value + 1, 0, 100, 1, 48);
 
                     micromoveVal += offsetValue;
@@ -663,6 +737,8 @@ AUDIO_CORE_RAM void Sequencer::play_microStep(int row)
                     {
                         assert(ccIndex < std::size(mtProject.values.midiInstrument[0].ccOut));
 
+                        // PNEM: a Performance MIDI CC column sends its value again at the next note
+                        pnem::perfcc::stepCcSent(ccChannel, ccIndex);
                         ccIndex = mtProject.values.midiInstrument[ccChannel - 1].ccOut[ccIndex];
 
                         killFxOnSlot(row, fxIndex);
@@ -731,6 +807,20 @@ AUDIO_CORE_RAM void Sequencer::play_microStep(int row)
                     break;
                 }
 
+                case fx.FX_TYPE_TEMPO_MULTIPLIER: // PNEM: X FX
+                {
+                    killFxOnSlot(row, fxIndex);
+                    atLeastOneFx = 1;
+
+                    if (early) break;
+                    player.tempoMultiplier.set(_fx.value);
+                    if (player.tempoMultiplier.x8 != 8)
+                    {
+                        player.tempoMultiplier.ownClock = true;
+                    }
+                    break;
+                }
+
                 case fx.FX_TYPE_SWING:
                     killFxOnSlot(row, fxIndex);
                     atLeastOneFx = 1;
@@ -790,7 +880,7 @@ AUDIO_CORE_RAM void Sequencer::play_microStep(int row)
                         playerRow.roll.startingVolume = -1;
                         if (playerRow.roll.volumeOption != rollVolumeOption_const)
                         {
-                            playerRow.roll.length = calcStepLength(row, playerRow.actual_pos);
+                            playerRow.roll.length = calcStepLength(row, sourceStep);
 
                             if (isSampleInstrument(stepSent.instrument) && isSampleTrack(row))
                             {
@@ -852,7 +942,7 @@ AUDIO_CORE_RAM void Sequencer::play_microStep(int row)
     if (stepToSend.note != STEP_NOTE_EMPTY)
     {
         // !micromove
-        if (!playerRow.micromove.isActive && playerRow.uStep == 1 && !playerRow.cancelStep)
+        if (!playerRow.micromove.isActive && beginStep && !playerRow.cancelStep)
         {
             startStep = 1;
             playerRow.micromove.reset();
@@ -916,7 +1006,7 @@ AUDIO_CORE_RAM void Sequencer::play_microStep(int row)
                     playerRow.roll.startingVolume = -1;
                     if (playerRow.roll.volumeOption != rollVolumeOption_const)
                     {
-                        playerRow.roll.length = calcStepLength(row, playerRow.actual_pos);
+                        playerRow.roll.length = calcStepLength(row, sourceStep);
 
                         if (_fxBis.type == fx.FX_TYPE_VOLUME)
                         {
@@ -1016,6 +1106,13 @@ AUDIO_CORE_RAM void Sequencer::play_microStep(int row)
         playerRow.stepTimer = 0; // od tej pory timer liczy w górę
 
         // ustawiamy nute
+        // A positive micro-move restores the saved step on a later call; recover
+        // its gate there as well, rather than losing it with the local variable.
+        if (gateLength < 0) {
+            for (const auto& effect : stepToSend.fx)
+                if (effect.type == fx.FX_TYPE_GATE_LENGTH)
+                    gateLength = mapClamped<int>(effect.value, 0, 100, 0, 47);
+        }
         playerRow.noteLength = gateLength; // ustawiany z fxa, -1 to nieskonczonosc
         playerRow.noteTimer = 0;           // od tej pory timer liczy w górę
 
@@ -1087,6 +1184,7 @@ AUDIO_CORE_RAM void Sequencer::play_microStep(int row)
     // **************************
     // 		kontynuowanie nuty
     // **************************
+    if (early) return;
     if (playerRow.stepSent.note != STEP_NOTE_EMPTY && playerRow.performanceStepRepeater != 0)
     {
         uint16_t period = stutterValToPeriod(playerRow.performanceStepRepeater);
@@ -1166,7 +1264,7 @@ AUDIO_CORE_RAM void Sequencer::play_microStep(int row)
                 {
                     playerRow.stepContRoll = playerRow.stepSent;
 
-                    playerRow.noteLength = rollValToMicroSteps(playerRow.roll.period) / 2;
+                    playerRow.noteLength = microsteps / 2;
 
                     if (playerRow.roll.type == fx.rollType_noteUp)
                     {
@@ -1176,7 +1274,7 @@ AUDIO_CORE_RAM void Sequencer::play_microStep(int row)
                     else if (playerRow.roll.type == fx.rollType_noteDown)
                     {
                         playerRow.stepContRoll.note =
-                          clamp<int>(--playerRow.stepContRoll.note, 0, 127);
+                          clamp<int>(playerRow.stepContRoll.note - 1, 0, 127);
                     }
                     else if (playerRow.roll.type == fx.rollType_noteRandom)
                     {
@@ -1224,6 +1322,40 @@ AUDIO_CORE_RAM void Sequencer::play_microStep(int row)
             }
         }
     }
+    anticipateNextStep(row);
+}
+
+// Look ahead only where the next local step is deterministic. Transport-changing
+// effects and transitions fall back to their ordinary boundary; never guess a pattern.
+void Sequencer::anticipateNextStep(int row)
+{
+    auto& tr = player.track[row];
+    if (!player.isPlay || player.selectionMode || player.performanceMode || tr.recOpen ||
+        !tr.isActive || isTrackEngineMuted(row) || anticipatedStep[row] ||
+        player.breakPattern || player.tempoFx.stopAfterCurrentStep || loopResetPending) return;
+    const int masterLast = currentPattern->track[0].length;
+    if (player.globalPos >= masterLast && (player.songMode || renderMode || sequencialSwitch_GetNext() > 0)) return;
+    const int resetPeriod = currentPattern->resetBars();
+    if (resetPeriod && barsSinceReset + 1 >= resetPeriod &&
+        stepInBar + 1 >= getMetronomeNumerator() * getMetronomeDenominator()) return;
+    const int current = soundingStep(row);
+    const int last = usesTrackLoop(row) ? currentPattern->trackLastStep(row) : masterLast;
+    const int next = current >= last ? 0 : current + 1;
+    const auto& step = currentPattern->track[row].step[next];
+    const int advance = advanceMicroticks(step.micromove);
+    if (!advance || tr.uStep != 49 - advance) return;
+    for (const auto& effect : step.fx) {
+        if (effect.type == fx.FX_TYPE_TEMPO || effect.type == fx.FX_TYPE_SWING ||
+            effect.type == fx.FX_TYPE_BREAK_PATTERN) return;
+    }
+    // Preserve a previously delayed event: chronological event ordering still applies.
+    const auto delayed = tr.micromove;
+    const auto pass = tr.passCount;
+    if (!next) ++tr.passCount;
+    anticipatedStep[row] = next + 1;
+    play_microStep(row, next);
+    tr.passCount = pass;
+    if (delayed.isArmed) tr.micromove = delayed;
 }
 
 AUDIO_CORE_RAM uint8_t Sequencer::getNextArpNote(strPlayer::strPlayerTrack* playerRow)
@@ -1383,6 +1515,7 @@ void Sequencer::play(void)
 }
 AUDIO_CORE_RAM void Sequencer::play(uint8_t fromPos)
 {
+    if (newFileManager.getCurrentOperation() == fmSplitSlices) return;
     fromPos = clamp<int>(fromPos, 0, MAXSTEP);
 
     LOGF("sequencer play from step %d (%s mode)\n", fromPos, player.songMode ? "song" : "pattern");
@@ -1405,10 +1538,14 @@ AUDIO_CORE_RAM void Sequencer::play(uint8_t fromPos)
     internalTickClock.reset();
 
     player.uStep = 1;
+    startLoopClock(fromPos);
+    player.tempoMultiplier.reset();
+    if (!fromPos) applyPatternStartTempoMultiplier();
     player.globalPos = fromPos;
     for (int trackIdx = 0; trackIdx < kAllTracks; trackIdx++)
     {
         player.track[trackIdx].uStep = 1;
+        cyclePos[trackIdx] = fromPos;
         player.track[trackIdx].actual_pos = fromPos;
         player.track[trackIdx].actual_pos_absolute = fromPos;
 
@@ -1423,6 +1560,7 @@ AUDIO_CORE_RAM void Sequencer::play(uint8_t fromPos)
 
 void Sequencer::playSelection(bool looped) // potrzebuje aktualnego zaznaczenia
 {
+    if (newFileManager.getCurrentOperation() == fmSplitSlices) return;
     if (player.isPlay && !player.selectionMode)
         return;
 
@@ -1463,6 +1601,7 @@ void Sequencer::playSelection(bool looped) // potrzebuje aktualnego zaznaczenia
 
     player.uStep = 1;
 
+    startLoopClock(player.loopSelection.firstStep);
     player.globalPos = player.loopSelection.firstStep;
 
     player.isStop = 0;
@@ -1507,6 +1646,7 @@ void Sequencer::playSong(void)
 
 void Sequencer::playSongFromPosition(uint8_t fromPos)
 {
+    if (newFileManager.getCurrentOperation() == fmSplitSlices) return;
     uint8_t patternToStart = newFileManager.getSongPattern(fromPos);
     uint8_t currentPatternIdx = mtProject.values.actualPattern;
 
@@ -1572,6 +1712,7 @@ void Sequencer::stopAllOpenNotes(void)
 {
     for (int trackIdx = 0; trackIdx < kAllTracks; trackIdx++)
     {
+        trkrLive::voice[trackIdx] = 0;
         stopOpenNoteOnTrack(trackIdx);
     }
     liveRecHeldNotesCount = 0;
@@ -1581,6 +1722,7 @@ void Sequencer::onMaxTracksChanged(uint8_t maxTracks)
 {
     for (int tr = maxTracks; tr < kAllTracks; tr++)
     {
+        trkrLive::voice[tr] = 0;
         stopOpenNoteOnTrack(tr);
         player.track[tr].roll.reset();
         if (player.selectionMode)
@@ -1616,6 +1758,7 @@ void Sequencer::stopOpenNoteOnTrack(int track, bool leaveStepOpen)
 
     if (player.track[track].recOpen || player.track[track].stepOpen || player.track[track].noteOpen)
     {
+        player.track[track].noteSource = -1;
         player.track[track].stepOpen = leaveStepOpen;
         player.track[track].noteOpen = 0;
         player.track[track].recOpen = 0;
@@ -1660,18 +1803,30 @@ void Sequencer::stop(StopContext context)
 {
     LOG("sequencer stop");
 
+    memset(anticipatedStep, 0, sizeof(anticipatedStep));
+    loopResetPending = false;
+    trackPhaseReset = false;
     songTimer.stop();
     stopAllOpenNotes();
     cancelFxes();
+    // PNEM: X FX: the next take starts with track 1's clock
+    player.tempoMultiplier.ownClock = false;
+    player.tempoMultiplier.clockPhase = 0;
+    player.tempoMultiplier.externalEighths = 0;
 
     player.isPlay = 0;
     player.isStop = 1;
     player.isREC = 0;
     player.startRecOnExtClk = 0;
 
+    speedClockActive = false;
+    applyRatesPending = false;
+    audioResetPending = false;
     player.uStep = 0;
     player.selectionMode = false;
     player.selectionModeLooped = false;
+    // Song Loop: Stop ends the loop
+    songloop::stopped();
 
     player.swing.resetSwing();
 
@@ -1851,8 +2006,15 @@ void Sequencer::startRecOnExtClk_Reset(void)
 {
     player.startRecOnExtClk = 0;
 }
+#ifdef FEATURE_SYNTH
+static const Sequencer::strPattern::strTrack::strStep* lastMappedCCStep = nullptr;
+#endif
+
 void Sequencer::recStart(void)
 {
+#ifdef FEATURE_SYNTH
+    lastMappedCCStep = nullptr;
+#endif
     player.isREC = 1;
     stopAllOpenNotes();
 
@@ -1891,6 +2053,9 @@ void Sequencer::showPreRollPopup()
 
 void Sequencer::recEnable(bool enable)
 {
+#ifdef FEATURE_SYNTH
+    lastMappedCCStep = nullptr;
+#endif
     player.isREC = enable;
     if (!enable)
     {
@@ -1903,9 +2068,104 @@ AUDIO_CORE_RAM uint8_t Sequencer::isCustomPlayMode(uint8_t row)
     return player.performanceMode && player.track[row].performancePlayMode >= PLAYMODE_CUSTOM_1;
 }
 
+void Sequencer::applyTrackRates(bool starting)
+{
+    const bool oldActive = speedClockActive;
+    bool nextActive = false;
+    for (int t = 0; t < kAllTracks; ++t)
+    {
+        const uint8_t code = player.selectionMode || player.performanceMode ? 3 : currentPattern->trackSpeed(t);
+        const bool changed = activeTrackSpeed[t] != code;
+        if (starting || audioResetPending || changed || !oldActive)
+        {
+            if (starting || audioResetPending || changed) anticipatedStep[t] = 0;
+            audioMicrostep[t] = 1;
+            audioCountdown[t] = 0;
+        }
+        if (!starting && (audioResetPending || changed)) cyclePos[t] = 0;
+        activeTrackSpeed[t] = code;
+        nextActive |= code != 3;
+    }
+    if (oldActive && !nextActive) trackPhaseReset = true;
+    speedClockActive = nextActive;
+    audioResetPending = false;
+    applyRatesPending = false;
+}
+
+void Sequencer::processScaledTrackTick()
+{
+    static constexpr uint8_t periods[] = { 48, 24, 16, 12, 8, 6, 3 };
+    for (int t = 0; t < kAllTracks; ++t)
+    {
+        if (!audioCountdown[t])
+        {
+            const auto masterMicrostep = player.track[t].uStep;
+            player.track[t].uStep = audioMicrostep[t];
+            play_microStep(t);
+            player.track[t].uStep = masterMicrostep;
+            if (++audioMicrostep[t] > 48)
+            {
+                audioMicrostep[t] = 1;
+                const int next = soundingStep(t) + 1;
+                cyclePos[t] = next > currentPattern->trackLastStep(t) ? 0 : next;
+                if (!cyclePos[t]) ++player.track[t].passCount;
+            }
+            audioCountdown[t] = periods[activeTrackSpeed[t] < 7 ? activeTrackSpeed[t] : 3];
+        }
+        --audioCountdown[t];
+    }
+}
+
+void Sequencer::startLoopClock(uint16_t step)
+{
+    memset(anticipatedStep, 0, sizeof(anticipatedStep));
+    const int bar = getMetronomeNumerator() * getMetronomeDenominator();
+    stepInBar = step % bar;
+    barsSinceReset = step / bar;
+    loopResetPending = false;
+    trackPhaseReset = false;
+    applyTrackRates(true);
+    // First sound waits for the first master microtick, just like the legacy clock.
+    audioResetPending = false;
+    applyRatesPending = false;
+    for (int t = 0; t < kAllTracks; ++t) audioCountdown[t] = 11;
+}
+
+void Sequencer::advanceLoopReset()
+{
+    if (++stepInBar < getMetronomeNumerator() * getMetronomeDenominator()) return;
+    stepInBar = 0;
+    applyRatesPending = true;
+    if (player.selectionMode || player.performanceMode)
+    {
+        loopResetPending = false;
+        barsSinceReset = 0;
+        return;
+    }
+    const int period = currentPattern->resetBars();
+    if (period) ++barsSinceReset;
+    else barsSinceReset = 0;
+    if (!loopResetPending && (!period || barsSinceReset < period)) return;
+    if (speedClockActive) audioResetPending = true;
+    else memset(cyclePos, 0, sizeof(cyclePos));
+    loopResetPending = false;
+    trackPhaseReset = true;
+    barsSinceReset = 0;
+}
+
 void Sequencer::switchRowStep(uint8_t row) // przełączamy stepy w zależności od trybu grania
 {
     assert(row < kAllTracks);
+
+    const bool independent = usesTrackLoop(row);
+    if (independent && !speedClockActive)
+    {
+        const int next = soundingStep(row) + 1;
+        cyclePos[row] = player.breakPattern || next > currentPattern->trackLastStep(row) ? 0 : next;
+        if (!cyclePos[row]) ++player.track[row].passCount;
+    }
+    else if (!speedClockActive)
+        cyclePos[row] = (player.track[row].actual_pos + 1) % (currentPattern->track[0].length + 1);
 
     int8_t playMode = PLAYMODE_FORWARD;
     // length => lastStepIndex
@@ -1976,7 +2236,7 @@ void Sequencer::switchRowStep(uint8_t row) // przełączamy stepy w zależności
             if ((player.track[row].actual_pos > lastPos) || (player.breakPattern))
             {
                 player.track[row].actual_pos = startPos;
-                player.track[row].passCount++;
+                if (!independent) player.track[row].passCount++;
 
                 if (player.track[row].performanceSourcePattern != -1)
                 {
@@ -2088,6 +2348,16 @@ void Sequencer::switchRowStep(uint8_t row) // przełączamy stepy w zależności
             break;
     }
 
+    if (row == kAllTracks - 1)
+    {
+        if (speedClockActive && player.breakPattern)
+        {
+            audioResetPending = true;
+            applyRatesPending = true;
+        }
+        advanceLoopReset();
+    }
+
     if (player.endOfPattern)
     {
         bool isNextPatternAvailable = 0; // jeśli 0 to song sie skonczyl
@@ -2110,6 +2380,7 @@ void Sequencer::switchRowStep(uint8_t row) // przełączamy stepy w zależności
             if (reuseCurrent)
             {
                 cancelFxes();
+                applyPatternStartTempoMultiplier();
             }
             else
             {
@@ -2141,6 +2412,7 @@ void Sequencer::switchRowStep(uint8_t row) // przełączamy stepy w zależności
             if (reuseCurrent)
             {
                 cancelFxes();
+                applyPatternStartTempoMultiplier();
             }
             else
             {
@@ -2157,7 +2429,11 @@ void Sequencer::switchRowStep(uint8_t row) // przełączamy stepy w zależności
             }
         }
 
-        player.onPatternOrSelectionEnd();
+        // Song Loop: Performance stays on while the block loops
+        if (!(player.onPatternOrSelectionEnd == cbkTurnOffPerformanceMode && songloop::keepPerformance()))
+        {
+            player.onPatternOrSelectionEnd();
+        }
         if (!isNextPatternAvailable)
             player.onSongEnd();
 
@@ -2420,7 +2696,7 @@ AUDIO_CORE_RAM void Sequencer::reset_actual_pos(uint8_t row, uint8_t delta /* = 
 
     else if (player.track[row].performancePlayMode == PLAYMODE_BACKWARD)
     {
-        player.track[row].actual_pos = currentPattern->track[row].length - delta;
+        player.track[row].actual_pos = (player.performanceMode && isPerformanceTrack(row) ? player.performance.trackLength[row] : currentPattern->track[0].length) - delta;
     }
 
     else if (player.track[row].performancePlayMode == PLAYMODE_PINGPONG)
@@ -2609,6 +2885,49 @@ uint16_t Sequencer::getChordBitmaskForArp(uint8_t chord)
     return chordDef[chord];
 }
 
+namespace trkrLive
+{
+volatile uint32_t voice[16] = {};
+volatile uint32_t attack[8] = {};
+
+static_assert(kMidiTracks == 8 && kMidiInstrumentsCount >= 16);
+static_assert(sizeof(mtProject.values.midiInstrument[0].reserved) >= 7);
+constexpr uint8_t mixerVersion = 1;
+
+// Validate the signature per strip. Untagged, old and invalid values are
+// unity, including a zero-filled new project. A tagged zero is intentional.
+uint8_t level(int index)
+{
+    if (unsigned(index) >= kMidiTracks) return 127;
+    const volatile uint8_t* b = mtProject.values.midiInstrument[8 + index].reserved;
+    if (b[2] != 'J' || b[3] != 'H' || b[4] != 'M' || b[5] != mixerVersion) return 127;
+    const uint8_t value = b[6];
+    return value <= 127 ? value : 127;
+}
+
+bool setLevel(int index, int value)
+{
+    if (unsigned(index) >= kMidiTracks || unsigned(value) > 127 || level(index) == value)
+        return false;
+    volatile uint8_t* b = mtProject.values.midiInstrument[8 + index].reserved;
+    // Value first, tag last. The audio reader never needs a lock or file I/O.
+    b[6] = uint8_t(value);
+    b[2] = 'J';
+    b[3] = 'H';
+    b[4] = 'M';
+    b[5] = mixerVersion;
+    return true;
+}
+}
+
+uint32_t Sequencer::triggeredPads(int track)
+{
+    if (unsigned(track) >= kAllTracks || isTrackEngineMuted(track)) return 0;
+    const uint32_t v = trkrLive::voice[track];
+    if ((v & 0x80000000u) && (track >= 8 || !instrumentPlayer[track].sampleVoicePlaying())) return 0;
+    return v & 0x007fffffu;
+}
+
 AUDIO_CORE_RAM void Sequencer::sendMidiChordOn(uint8_t track,
                                                strPlayer::strPlayerTrack::strSendStep* step)
 {
@@ -2627,6 +2946,20 @@ AUDIO_CORE_RAM void Sequencer::sendMidiChordOn(uint8_t track,
     uint8_t instrumentVelo = getInstrumentVelo(step->instrument);
     int16_t chordBitmask = getChordBitmask(chordNumber);
 
+    int velocity = step->volume == -1
+                     ? instrumentVelo
+                     : mapClamped<int>(step->volume, 0, 100, 0, kMaxMidiVelocity);
+
+    int deltaPerformanceVelocityFx =
+      mapClamped(player.track[track].performanceMidiVolumeFx.value,
+                 player.track[track].performanceMidiVolumeFx.minValue,
+                 player.track[track].performanceMidiVolumeFx.maxValue,
+                 -kMaxMidiVelocity,
+                 kMaxMidiVelocity);
+    velocity = clamp(velocity + deltaPerformanceVelocityFx, 0, kMaxMidiVelocity);
+
+    velocity = trkrLive::scaled(track, velocity);
+    trkrLive::trigger(track, step->note, chordBitmask, velocity);
     for (uint8_t a = 0; a < CHORD_FOR_MAX; a++)
     {
         int16_t noteToSend = step->note + a;
@@ -2634,18 +2967,6 @@ AUDIO_CORE_RAM void Sequencer::sendMidiChordOn(uint8_t track,
             noteToSend >= STEP_NOTE_MIN)
 
         {
-            int velocity = step->volume == -1
-                             ? instrumentVelo
-                             : mapClamped<int>(step->volume, 0, 100, 0, kMaxMidiVelocity);
-
-            int deltaPerformanceVelocityFx =
-              mapClamped(player.track[track].performanceMidiVolumeFx.value,
-                         player.track[track].performanceMidiVolumeFx.minValue,
-                         player.track[track].performanceMidiVolumeFx.maxValue,
-                         -kMaxMidiVelocity,
-                         kMaxMidiVelocity);
-            velocity = clamp(velocity + deltaPerformanceVelocityFx, 0, kMaxMidiVelocity);
-
             sendMidiNoteOn(noteToSend,
                            velocity,
                            instrumentIdxToMidiChannel(step->instrument),
@@ -2697,6 +3018,11 @@ AUDIO_CORE_RAM void Sequencer::sendNoteOn(uint8_t track,
         return;
     }
 
+    if (toMidi) // PNEM: MIDI CC A-F as Performance columns: values the channel doesn't have yet
+    {
+        pnem::perfcc::beforeMidiNote(track, step->instrument);
+    }
+
     if (toMidi || toSynth)
     {
         if ((step->fx[0].type == fx.FX_TYPE_MIDI_CHORD && step->fx[1].type != fx.FX_TYPE_ARP) ||
@@ -2721,12 +3047,15 @@ AUDIO_CORE_RAM void Sequencer::sendNoteOn(uint8_t track,
 
             velocity = clamp(velocity + deltaPerformanceVelocityFx, 0, kMaxMidiVelocity);
 
+            velocity = trkrLive::scaled(track, velocity);
+            trkrLive::trigger(track, step->note, 1, velocity);
             sendMidiNoteOn(
               step->note, velocity, instrumentIdxToMidiChannel(step->instrument), toSynth);
         }
     }
     else if (isSampleInstrument(step->instrument) && isSampleTrack(track))
     {
+        trkrLive::trigger(track, step->note, 1, step->volume == 0 ? 0 : 127, true);
         instrumentPlayer[track].noteOn(step->instrument,
                                        step->note,
                                        step->volume,
@@ -2741,7 +3070,7 @@ AUDIO_CORE_RAM void Sequencer::sendNoteOff(uint8_t track,
                                            strPlayer::strPlayerTrack::strSendStep* step,
                                            int8_t offOption)
 {
-
+    trkrLive::voice[track] = 0;
     int instrument = step->instrument;
     bool isMidi = isMidiInstrument(instrument);
     bool isSynth = isSynthInstrument(instrument);
@@ -2790,19 +3119,61 @@ AUDIO_CORE_RAM void Sequencer::loadNextPattern(uint8_t patternNumber)
 
 uint8_t Sequencer::getDestRecordingStep(uint8_t track, bool quantize, bool noteOff)
 {
-    int destPos = player.track[track].actual_pos;
+    int destPos = soundingStep(track);
+    const int period = 1 + (usesTrackLoop(track) ? currentPattern->trackLastStep(track) :
+                                                   currentPattern->track[0].length);
 
-    if (quantize && player.track[track].uStep > 24)
+    if (quantize && trackRecordingMicrostep(track) > 24)
     {
-        destPos = (destPos + 1) % (getActualPattern()->track[0].length + 1);
+        destPos = (destPos + 1) % period;
     }
 
     if (noteOff && destPos == player.track[track].recNoteOnStepIdx)
     {
-        destPos = (destPos + 1) % (getActualPattern()->track[0].length + 1);
+        destPos = (destPos + 1) % period;
     }
 
     return destPos;
+}
+
+// Signed recording uses the nearest local grid point. Keep the original
+// 0..100 playback quantizer, choosing its inverse so old projects retain timing.
+Sequencer::RecordingPosition Sequencer::nearestRecordingPosition(uint8_t track) const
+{
+    const int last = usesTrackLoop(track) ? currentPattern->trackLastStep(track) : currentPattern->track[0].length;
+    int dest = soundingStep(track);
+    int ticks = clamp<int>(trackRecordingMicrostep(track), 1, 48) - 1;
+    if (ticks > 24) {
+        ticks -= 48;
+        dest = (dest + 1) % (last + 1);
+    }
+    if (!ticks) return {uint8_t(dest), -1}; // blank is exact grid; legacy m0 delays one tick
+    const int magnitude = ticks < 0 ? -ticks : ticks;
+    const int value = (magnitude * 100 + 46) / 47 - 2;
+    return {uint8_t(dest), encodeMicroMove(ticks < 0 ? -value : value)};
+}
+
+bool Sequencer::recordLiveNoteOff(uint8_t track)
+{
+    const bool micro = recMicrotiming();
+    auto position = micro ? nearestRecordingPosition(track) :
+        RecordingPosition{getDestRecordingStep(track, true, true), -1};
+    auto& tr = player.track[track];
+    const int start = tr.recNoteOnStepIdx;
+    if (micro && position.step == start) {
+        // Original OFF collision policy: keep the ON, advance exactly one
+        // local step, and do not carry a timing offset to the displaced OFF.
+        const int period = 1 + (usesTrackLoop(track) ? currentPattern->trackLastStep(track) :
+                                                       currentPattern->track[0].length);
+        position.step = (position.step + 1) % period;
+        position.microMove = -1;
+    }
+    auto& off = currentPattern->track[track].step[position.step];
+    if (!off.isNoteEmpty()) return false;
+    off.note = STEP_NOTE_OFF_DEFAULT;
+    if (micro) off.micromove = position.microMove;
+    if (micro && position.microMove < -1) anticipatedStep[track] = position.step + 1;
+    return true;
 }
 
 uint8_t Sequencer::recMicrotiming()
@@ -2816,12 +3187,189 @@ uint8_t Sequencer::recVelocity()
            mtConfig.general.recOptions == recOptions_velocity;
 }
 
+#ifdef FEATURE_SYNTH
+// Use the same manual voice state as the existing live player, so transport
+// stop and project changes can close these notes through the normal cleanup.
+void Sequencer::previewSelectedInstrument(bool pressed, uint8_t pad)
+{
+    // Separate from note pads (0..47), ordinary MIDI and mapped MIDI (1024+).
+    const int source = 512 + pad;
+    if (!pressed) { releaseRoutedNote(source); return; }
+    const int instrument = mtProject.values.lastUsedInstrument;
+    int note = 60; // Synth/MIDI middle C (displayed as C3).
+    if (isSampleInstrument(instrument)) {
+        const auto& inst = mtProject.instrument[instrument];
+        if (!inst.isActive) return;
+        // Retain legacy sample tuning; preview its native root without rewriting it.
+        note = inst.playMode == playModeBeatSlice ? FIRST_BEAT_SLICE_NOTE :
+               inst.cycleLoop() && inst.cycleTuned() ? 36 : 60 - inst.sampleRootOffset();
+    }
+    playRoutedNote(instrument, note, 127, source);
+}
+
+void Sequencer::playRoutedNote(int instrument, uint8_t note, uint8_t velocity, int16_t source)
+{
+    releaseRoutedNote(source);
+    const bool synth = isSynthInstrument(instrument);
+    const bool midi = synth || isMidiInstrument(instrument);
+    const int count = midi ? kAllTracks : kSampleTracks;
+    const int first = midi ? kSampleTracks : 0;
+    for (int offset = 0; offset < count; ++offset)
+    {
+        const int track = (first + offset) % count;
+        auto& voice = player.track[track];
+        if (voice.noteOpen || voice.recOpen || isTrackEngineMuted(track))
+            continue;
+
+        voice.noteOpen = 1;
+        voice.recOpen = 1;
+        voice.noteLength = -1;
+        voice.noteSource = source;
+        voice.stepSent.note = note;
+        voice.stepSent.instrument = instrument;
+        if (midi)
+        {
+            // Two inputs can target the same synth pitch. Only the last held
+            // key releases it, so do not stack another indistinguishable note.
+            for (const auto& other : player.track)
+                if (&other != &voice && other.noteOpen && other.recOpen &&
+                    other.stepSent.instrument == instrument && other.stepSent.note == note)
+                    return;
+            sendMidiNoteOn(note, velocity, instrumentIdxToMidiChannel(instrument), synth);
+        }
+        else
+        {
+            const int level = mapClamped<int>(velocity, 0, 127, 0, getInstrumentVelo(instrument));
+            instrumentPlayer[track].noteOff();
+            instrumentPlayer[track].noteOn(instrument, note, velocityToVolume(level), fx.FX_TYPE_VOLUME, 0, 0, 0);
+            engine.setLastUsedVoice(track);
+        }
+        return;
+    }
+}
+
+bool Sequencer::releaseRoutedNote(int16_t source)
+{
+    for (int track = 0; track < kAllTracks; ++track)
+    {
+        auto& voice = player.track[track];
+        if (!voice.recOpen || !voice.noteOpen || voice.noteSource != source)
+            continue;
+        voice.noteSource = -1;
+        voice.recOpen = 0;
+        voice.noteOpen = 0;
+        const auto& step = voice.stepSent;
+        if (isSynthInstrument(step.instrument) || isMidiInstrument(step.instrument))
+        {
+            for (const auto& other : player.track)
+                if (other.noteOpen && other.recOpen && other.stepSent.instrument == step.instrument &&
+                    other.stepSent.note == step.note)
+                    return true;
+            sendMidiNoteOff(step.note, 0, instrumentIdxToMidiChannel(step.instrument), isSynthInstrument(step.instrument));
+        }
+        else
+            instrumentPlayer[track].noteOff();
+        return true;
+    }
+    return false;
+}
+
+bool Sequencer::releaseMappedInput(int16_t source)
+{
+    const int16_t recorded = source + midiInputMap::kSourceCount;
+    for (auto& voice : player.track)
+    {
+        if ((voice.recOpen || voice.noteOpen) && voice.noteSource == recorded)
+        {
+            handleNoteOff(GRID_OUTSIDE_PATTERN, voice.stepSent.note, 0, recorded);
+            if (!isPlay() && !isRec() && isEditMode() && mtInterface.isPatternScreenActive() && noMoreRecOpen())
+                patternEditor.moveCursorByStepParallel();
+            patternEditor.refreshPatternFromOutsideModule();
+            return true;
+        }
+    }
+    return releaseRoutedNote(source);
+}
+
+bool Sequencer::recordMappedSynthCC(int instrument, uint8_t number, uint8_t value)
+{
+    if (number < 110 || number > 119 || player.preRecMetronomeActive)
+        return false;
+    const bool edit = isEditMode() && mtInterface.isPatternScreenActive() &&
+                      mtPopups.getStepPopupState() == stepPopupNone;
+    const bool playing = isPlay();
+    if (!(edit || (isRec() && playing)))
+        return false;
+
+    constexpr uint8_t types[] = {strFxConsts::FX_TYPE_SEND_CC_A, strFxConsts::FX_TYPE_SEND_CC_B,
+        strFxConsts::FX_TYPE_SEND_CC_C, strFxConsts::FX_TYPE_SEND_CC_D, strFxConsts::FX_TYPE_SEND_CC_E,
+        strFxConsts::FX_TYPE_SEND_CC_F, strFxConsts::FX_TYPE_DELAY_SEND, strFxConsts::FX_TYPE_REVERB_SEND,
+        strFxConsts::FX_TYPE_PANNING, strFxConsts::FX_TYPE_SYNTH_GAIN};
+    const int type = types[number - 110];
+    const int encoded = number < 116 ? mtProject.values.synthPart[instrumentIdxToSynthIdx(instrument)].macroValue[number - 110] :
+        (value * getFxMax(type) + 63) / 127;
+    // Step entry follows the cursor. While running, prefer the selected armed track,
+    // then try the other armed tracks if that row belongs to another instrument.
+    const int selected = getActualTrack();
+    const int single = playing ? getSingleArmedTrack() : -1;
+    const int first = single >= 0 ? single : selected;
+    const int visibleTracks = getProjectMaxTracks();
+    if (first < 0 || first >= visibleTracks) return false;
+    for (int offset = 0; offset < (playing ? visibleTracks : 1); ++offset)
+    {
+        const int track = (first + offset) % visibleTracks;
+        if (playing && !isRecArmedOnTrack(track))
+            continue;
+        const int row = playing ? getDestRecordingStep(track, !recMicrotiming()) : getActualStep();
+        if (row < 0 || row > currentPattern->track[0].length)
+            return false;
+        auto& step = currentPattern->track[track].step[row];
+        // An empty note row may already contain independent velocity or timing.
+        // The instrument matters for playable notes and for existing pattern FX.
+        const bool hasPatternFx = step.fx[0].type != fx.FX_TYPE_NONE || step.fx[1].type != fx.FX_TYPE_NONE;
+        if ((step.note >= 0 || hasPatternFx) && step.instrument != instrument)
+            continue;
+        int slot = -1;
+        for (int i = 1; i >= 0; --i)
+        {
+            if (step.fx[i].type == type) { slot = i; break; }
+            if (slot < 0 && step.fx[i].type == fx.FX_TYPE_NONE) slot = i;
+        }
+        if (slot < 0 || (step.fx[slot].type == type && step.fx[slot].value == encoded))
+            return false;
+        if (lastMappedCCStep != &step || step.fx[slot].type != type)
+            newFileManager.storePatternUndoRevision();
+        lastMappedCCStep = &step;
+        step.instrument = instrument;
+        step.fx[slot].type = type;
+        step.fx[slot].value = encoded;
+        newFileManager.setActualPatternStructChanged();
+        return true;
+    }
+    return false;
+}
+
+void Sequencer::releaseRoutedChannel(int16_t firstSource)
+{
+    for (const auto& voice : player.track)
+    {
+        const int source = voice.noteSource;
+        if (source >= firstSource && source < firstSource + 128)
+            releaseRoutedNote(source);
+        const int recorded = source - midiInputMap::kSourceCount;
+        if (recorded >= firstSource && recorded < firstSource + 128)
+            releaseMappedInput(recorded);
+    }
+}
+#endif
+
 AUDIO_CORE_FLASH void Sequencer::handleNoteOn(
   byte channel, // pochodzenie grida np. GRID_OUTSIDE_PATTERN
   byte note,
   int8_t velocity, // 0-127, historyczna wartosc specjalna -1 jest tozsama z 127
-  int16_t source)  // nr pada, jesli midi to source = nuta+100,
+  int16_t source, int mappedInstrument)  // nr pada, jesli midi to source = nuta+100,
 {
+    const int inputInstrument = mappedInstrument >= 0 ? mappedInstrument : mtProject.values.lastUsedInstrument;
     if (!recVelocity() || velocity < 0)
     {
         velocity = 127;
@@ -2858,7 +3406,7 @@ AUDIO_CORE_FLASH void Sequencer::handleNoteOn(
             {
                 // xxx: ignorujemy source?
                 step->instrument = changeInstrumentInSpecificOrder(
-                  mtProject.values.lastUsedInstrument, 0, !isSampleTrack(sel->firstTrack));
+                  inputInstrument, 0, !isSampleTrack(sel->firstTrack));
             }
             step->note = note;
 
@@ -2894,9 +3442,9 @@ AUDIO_CORE_FLASH void Sequencer::handleNoteOn(
         int8_t singleArmedTrack = getSingleArmedTrack();
         int startTrack = (singleArmedTrack >= 0) ? singleArmedTrack
                                                  : std::min<int>(getActualTrack(), maxTracks - 1);
-        int endTrack = (singleArmedTrack >= 0) ? (singleArmedTrack + 1) : maxTracks;
+        const int count = singleArmedTrack >= 0 ? 1 : (mappedInstrument >= 0 ? maxTracks : maxTracks - startTrack);
 
-        if (singleArmedTrack >= 0)
+        if (singleArmedTrack >= 0 && mappedInstrument < 0)
         {
             bool found = false;
             for (uint8_t i = 0; i < liveRecHeldNotesCount; i++)
@@ -2934,9 +3482,18 @@ AUDIO_CORE_FLASH void Sequencer::handleNoteOn(
             }
         }
 
-        for (int tr = startTrack; tr < endTrack; tr++)
+        for (int offset = 0; offset < count; ++offset)
         {
-            uint8_t destinationStep = isAnticipatedBeat1 ? 0 : getDestRecordingStep(tr, !recMicrotiming());
+            const int tr = (startTrack + offset) % maxTracks;
+#ifdef FEATURE_SYNTH
+            if (player.track[tr].recOpen && midiInputMap::isMonitorSource(player.track[tr].noteSource))
+                continue;
+#endif
+            if (mappedInstrument >= 0 && isSampleInstrument(mappedInstrument) && !isSampleTrack(tr))
+                continue;
+            const auto recording = nearestRecordingPosition(tr);
+            uint8_t destinationStep = isAnticipatedBeat1 ? 0 :
+                (recMicrotiming() ? recording.step : getDestRecordingStep(tr, true));
 
             strPattern::strTrack::strStep* step = &currentPattern->track[tr].step[destinationStep];
 
@@ -2951,7 +3508,7 @@ AUDIO_CORE_FLASH void Sequencer::handleNoteOn(
              * spr warunek wejscia w track
              */
             bool isPrerollPreviewOnly = player.preRecMetronomeActive && !isAnticipatedBeat1;
-            if ((isPrerollPreviewOnly || (step->isNoteEmpty() && !step->hasAnyFx())) && isRecArmedOnTrack(tr))
+            if ((isPrerollPreviewOnly || (step->isNoteEmpty() && (!step->hasAnyFx() || (mappedInstrument >= 0 && step->instrument == mappedInstrument)))) && isRecArmedOnTrack(tr))
             {
                 if (singleArmedTrack < 0 && player.track[tr].noteOpen && !padInstrumentEdit)
                 {
@@ -2980,7 +3537,7 @@ AUDIO_CORE_FLASH void Sequencer::handleNoteOn(
                 }
 
                 int newInstrument =
-                  padInstrumentEdit ? source : mtProject.values.lastUsedInstrument;
+                  padInstrumentEdit ? source : inputInstrument;
                 int inst =
                   changeInstrumentInSpecificOrder(newInstrument, 0, !isSampleTrack(tr));
                 velocity =
@@ -2994,16 +3551,16 @@ AUDIO_CORE_FLASH void Sequencer::handleNoteOn(
                     wasChangeInPattern = true;
 
                     player.track[tr].recOpen = 1;
+                    player.track[tr].noteSource = source;
                     player.track[tr].recNoteOnStepIdx = destinationStep;
+                    player.track[tr].noteLength = -1;
+                    player.track[tr].noteTimer = 0;
 
                     if (recMicrotiming())
                     {
-                        step->micromove =
-                          isAnticipatedBeat1
-                            ? 0
-                            : clamp<int>(mapClamped<int>(player.uStep, 1, 48, 0, 100),
-                                         getFxMin(fx.FX_TYPE_MICROMOVE),
-                                         getFxMax(fx.FX_TYPE_MICROMOVE));
+                        step->micromove = isAnticipatedBeat1 ? -1 : recording.microMove;
+                        // The live preview has already sounded this future cell.
+                        if (step->micromove < -1) anticipatedStep[tr] = destinationStep + 1;
 
                         wasChangeInPattern = true;
                     }
@@ -3017,6 +3574,9 @@ AUDIO_CORE_FLASH void Sequencer::handleNoteOn(
 
                 player.track[tr].stepSent.note = note;
                 player.track[tr].stepSent.instrument = inst;
+
+                if (isPrerollPreviewOnly && mappedInstrument >= 0)
+                    player.track[tr].noteSource = source;
 
                 if (doPreview)
                 {
@@ -3051,7 +3611,7 @@ AUDIO_CORE_FLASH void Sequencer::handleNoteOn(
     }
     else // czyli playMode / dogrywanie / wgrywanie akordów w edit
     {
-        int instrument = mtProject.values.lastUsedInstrument;
+        int instrument = inputInstrument;
         const int maxTracks = getProjectMaxTracks();
 
         for (int tryIdx = 0; tryIdx < maxTracks; tryIdx++)
@@ -3086,7 +3646,7 @@ AUDIO_CORE_FLASH void Sequencer::handleNoteOn(
                 else if (isSampleTrack(trackIdx))
                 {
                     instrumentPlayer[trackIdx].noteOff();
-                    instrumentPlayer[trackIdx].noteOn(mtProject.values.lastUsedInstrument,
+                    instrumentPlayer[trackIdx].noteOn(inputInstrument,
                                                       note,
                                                       velocityToVolume(velocity),
                                                       0,
@@ -3108,7 +3668,7 @@ AUDIO_CORE_FLASH void Sequencer::handleNoteOn(
 
                     step->note = note;
                     step->instrument = changeInstrumentInSpecificOrder(
-                      mtProject.values.lastUsedInstrument, 0, !isSampleTrack(trackIdx));
+                      inputInstrument, 0, !isSampleTrack(trackIdx));
 
                     wasChangeInPattern = true;
 
@@ -3186,9 +3746,19 @@ void Sequencer::handleNoteOff(byte channel, // pochodzenie grida np. GRID_OUTSID
             }
 
             // Only write the OFF once the last pad is released
-            if (liveRecHeldNotesCount == 0)
+            if (liveRecHeldNotesCount == 0
+#ifdef FEATURE_SYNTH
+                || midiInputMap::isRecordingSource(source)
+#endif
+            )
             {
                 uint8_t tr = singleArmedTrack;
+#ifdef FEATURE_SYNTH
+                if (midiInputMap::isMonitorSource(player.track[tr].noteSource) ||
+                    ((midiInputMap::isRecordingSource(source) || midiInputMap::isRecordingSource(player.track[tr].noteSource)) &&
+                     source != player.track[tr].noteSource))
+                    return;
+#endif
                 bool shouldOff = player.track[tr].recOpen || player.track[tr].noteOpen;
                 if (shouldOff)
                 {
@@ -3225,24 +3795,7 @@ void Sequencer::handleNoteOff(byte channel, // pochodzenie grida np. GRID_OUTSID
 
                     if (wasRecOpen && !padInstrumentEdit && !player.preRecMetronomeActive)
                     {
-                        uint8_t destinationStep = getDestRecordingStep(tr, !recMicrotiming(), true);
-                        strPattern::strTrack::strStep* step =
-                          &currentPattern->track[tr].step[destinationStep];
-
-                        if (step->isNoteEmpty())
-                        {
-                            wasChangeInPattern = true;
-
-                            step->note = STEP_NOTE_OFF_DEFAULT;
-
-                            if (recMicrotiming() && destinationStep == player.track[tr].actual_pos)
-                            {
-                                step->micromove =
-                                  clamp<int>(mapClamped<int>(player.uStep, 1, 48, 0, 100),
-                                             getFxMin(fx.FX_TYPE_MICROMOVE),
-                                             getFxMax(fx.FX_TYPE_MICROMOVE));
-                            }
-                        }
+                        wasChangeInPattern |= recordLiveNoteOff(tr);
                     }
                 }
             }
@@ -3252,7 +3805,12 @@ void Sequencer::handleNoteOff(byte channel, // pochodzenie grida np. GRID_OUTSID
             liveRecHeldNotesCount = 0;
             for (uint8_t tr = 0; tr < kAllTracks; tr++)
             {
-                uint8_t destinationStep = getDestRecordingStep(tr, !recMicrotiming(), true);
+#ifdef FEATURE_SYNTH
+                if (midiInputMap::isMonitorSource(player.track[tr].noteSource) ||
+                    ((midiInputMap::isRecordingSource(source) || midiInputMap::isRecordingSource(player.track[tr].noteSource)) &&
+                     source != player.track[tr].noteSource))
+                    continue;
+#endif
                 bool shouldOff = (player.track[tr].recOpen || player.track[tr].noteOpen) &&
                                  player.track[tr].stepSent.note == note;
 
@@ -3297,23 +3855,7 @@ void Sequencer::handleNoteOff(byte channel, // pochodzenie grida np. GRID_OUTSID
 
                     if (tr < getProjectMaxTracks() && wasRecOpen && !player.preRecMetronomeActive)
                     {
-                        strPattern::strTrack::strStep* step =
-                          &currentPattern->track[tr].step[destinationStep];
-
-                        if (step->isNoteEmpty())
-                        {
-                            wasChangeInPattern = true;
-
-                            step->note = STEP_NOTE_OFF_DEFAULT;
-
-                            if (recMicrotiming() && destinationStep == player.track[tr].actual_pos)
-                            {
-                                step->micromove =
-                                  clamp<int>(mapClamped<int>(player.uStep, 1, 48, 0, 100),
-                                             getFxMin(fx.FX_TYPE_MICROMOVE),
-                                             getFxMax(fx.FX_TYPE_MICROMOVE));
-                            }
-                        }
+                        wasChangeInPattern |= recordLiveNoteOff(tr);
                     }
                     break;
                 }
@@ -3364,7 +3906,8 @@ void Sequencer::updateTrackLengths(strPattern* pattern)
 {
     for (int trackIdx = 0; trackIdx < kAllTracks; trackIdx++)
     {
-        pattern->track[trackIdx].length = pattern->track[0].length;
+        if (!pattern->hasTrackLoop(trackIdx))
+            pattern->track[trackIdx].length = pattern->track[0].length;
     }
 }
 
@@ -3386,6 +3929,7 @@ uint8_t Sequencer::noMoreRecOpen()
 AUDIO_CORE_RAM void Sequencer::cancelFxes()
 {
     player.tempoFx.reset();
+    player.tempoMultiplier.reset();
 
     for (uint8_t a = 0; a < kAllTracks; a++)
     {
@@ -3586,8 +4130,11 @@ AUDIO_CORE_RAM uint8_t Sequencer::getInstrumentMidiOffset(uint8_t instrument)
 
 void Sequencer::switchRamPatternsNow()
 {
+    memset(anticipatedStep, 0, sizeof(anticipatedStep));
     cancelFxes();
     std::swap(currentPattern, bufferPattern);
+    if (player.isPlay) applyPatternStartTempoMultiplier();
+    applyRatesPending = true;
 
     int bufferPatternIdx = newFileManager.getLoadedPatternIndex();
     assert(bufferPatternIdx >= 0);
@@ -3597,6 +4144,10 @@ void Sequencer::switchRamPatternsNow()
 
     if (bufferPatternIdx != player.activePatternIdx)
     {
+        audioResetPending = speedClockActive;
+        memset(cyclePos, 0, sizeof(cyclePos));
+        trackPhaseReset = false;
+        barsSinceReset = 0;
         player.activePatternIdx = bufferPatternIdx;
         for (int row = 0; row < kAllTracks; row++)
         {
@@ -3658,7 +4209,10 @@ void Sequencer::switchPerformanceTrackNow(uint8_t trackToSwitch)
     Sequencer::strPattern* patternTo = currentPattern;
     Sequencer::strPattern* patternFrom = &fileManagerPerformancePatternBuffer;
 
+    const bool keepLoop = trackToSwitch != 0 && patternTo->hasTrackLoop(trackToSwitch);
+    const uint8_t savedLast = patternTo->track[trackToSwitch].length;
     patternTo->track[trackToSwitch] = patternFrom->track[trackToSwitch];
+    if (keepLoop) patternTo->track[trackToSwitch].length = savedLast;
     uint8_t track_len = patternFrom->track[trackToSwitch].length;
 
     setPerformanceTrackLength(trackToSwitch, track_len);
@@ -3900,9 +4454,11 @@ void Sequencer::handleMidiInStart(bool continuePlay, bool songMode)
             play();
             if (startStep > 0)
             {
+                startLoopClock(startStep);
                 player.globalPos = startStep;
                 for (int trackIdx = 0; trackIdx < kAllTracks; trackIdx++)
                 {
+                    cyclePos[trackIdx] = startStep;
                     player.track[trackIdx].actual_pos = startStep;
                     player.track[trackIdx].actual_pos_absolute = startStep;
                 }
@@ -3940,7 +4496,7 @@ void Sequencer::handleMidiInStop()
             {
                 for (int tick = 0; tick < nanoTicksInClockPulse; tick++)
                 {
-                    tick_uStep();
+                    tickExternalTempo();
                 }
                 externalClocksToPlay--;
             }
@@ -4112,4 +4668,61 @@ int instrumentIdxToSynthIdx(int instrumentIdx)
 {
     assert(isSynthInstrument(instrumentIdx));
     return instrumentIdxToMidiChannel(instrumentIdx) - 1;
+}
+
+// PNEM: X FX. After a tick of the sequencer (it took 8 / x8 project-tempo ticks): MIDI clock out
+// at the project tempo, once an X left 1 in this take (track 1's clock follows the pattern).
+AUDIO_CORE_RAM void Sequencer::tempoMultiplierClock(uint8_t x8)
+{
+    auto& tm = player.tempoMultiplier;
+    if (!player.isPlay || !x8)
+    {
+        return;
+    }
+    tm.clockPhase += 64 / x8;
+    if (tm.clockPhase >= tm.kClockPeriod)
+    {
+        tm.clockPhase -= tm.kClockPeriod;
+        if (tm.ownClock && (!player.selectionMode || player.selectionModeLooped))
+        {
+            sendMidiClock();
+        }
+    }
+}
+
+// PNEM: X FX. A new pattern starts with the X on its first step (any track), also for tracks that
+// start it elsewhere (Performance: backwards, at random). Tracks hidden by Max tracks don't play.
+AUDIO_CORE_RAM void Sequencer::applyPatternStartTempoMultiplier()
+{
+    const uint8_t maxTracks = getProjectMaxTracks();
+    for (uint8_t t = 0; t < maxTracks; t++)
+    {
+        for (uint8_t s = 0; s < kStepFxSlots; s++)
+        {
+            const auto& f = currentPattern->track[t].step[0].fx[s];
+            if (f.type == fx.FX_TYPE_TEMPO_MULTIPLIER)
+            {
+                player.tempoMultiplier.set(f.value);
+                if (player.tempoMultiplier.x8 != 8)
+                {
+                    player.tempoMultiplier.ownClock = true;
+                }
+                return;
+            }
+        }
+    }
+}
+
+
+AUDIO_CORE_RAM void Sequencer::tickExternalTempo()
+{
+    auto& tm = player.tempoMultiplier;
+    tm.externalEighths += 8;
+    while (tm.x8 && tm.externalEighths >= 64 / tm.x8)
+    {
+        const uint8_t rate = tm.x8;
+        tm.externalEighths -= 64 / rate;
+        tick_uStep();
+        tempoMultiplierClock(rate);
+    }
 }

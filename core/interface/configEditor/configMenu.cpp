@@ -1,3 +1,5 @@
+#include "pnemOptions.h"
+#include "pnemTranspose.h"
 #include "configEditor/configMenu.h"
 #include "configEditor/configEditor.h"
 
@@ -7,6 +9,9 @@
 #include "infoViewer/infoViewerDefs.h"
 
 #include "polyassert.h"
+
+#include "fileManager.h"
+#include "midiInputMap.h"
 
 #include <array>
 
@@ -42,6 +47,56 @@ cMenuGroup menuFunctionButtons(menuBase, "Fn buttons binding");
 
 cMenuGroup menuCredits(menuBase, "Info");
 
+#ifdef FEATURE_SYNTH
+cMenuGroup menuMidiRoutes(menuBase, "MIDI input map");
+static const char* const routeNames[] = {
+    "Default", "Synth 1", "Synth 2", "Synth 3", "Sample 01", "Sample 02",
+    "Sample 03", "Sample 04", "Sample 05", "Sample 06", "Sample 07", "Sample 08",
+    "Sample 09", "Sample 10", "Sample 11", "Sample 12", "Sample 13", "Sample 14",
+    "Sample 15", "Sample 16", "Sample 17", "Sample 18", "Sample 19", "Sample 20",
+    "Sample 21", "Sample 22", "Sample 23", "Sample 24", "Sample 25", "Sample 26",
+    "Sample 27", "Sample 28", "Sample 29", "Sample 30", "Sample 31", "Sample 32",
+    "Sample 33", "Sample 34", "Sample 35", "Sample 36", "Sample 37", "Sample 38",
+    "Sample 39", "Sample 40", "Sample 41", "Sample 42", "Sample 43", "Sample 44",
+    "Sample 45", "Sample 46", "Sample 47", "Sample 48",
+};
+static_assert(std::size(routeNames) == midiInputMap::kLastTarget + 1);
+
+template<int channel>
+struct MidiRouteMenuItem
+{
+    static void save()
+    {
+        mtProject.values.midiInstrument[channel - 1].reserved[1] = midiInputMap::kSignature;
+        sequencer.stopManualNotes();
+        newFileManager.setProjectStructChanged();
+    }
+
+    strItemTypeListTextWithAction setup{ &mtProject.values.midiInstrument[channel - 1].reserved[0],
+                                         std::size(routeNames), routeNames, save };
+    cMenuItem item;
+    explicit MidiRouteMenuItem(const char* label)
+      : item(menuMidiRoutes, label, nullptr, menuTypeItemListTextWithAction, &setup) {}
+};
+
+static MidiRouteMenuItem<1> channel1("Channel 01");
+static MidiRouteMenuItem<2> channel2("Channel 02");
+static MidiRouteMenuItem<3> channel3("Channel 03");
+static MidiRouteMenuItem<4> channel4("Channel 04");
+static MidiRouteMenuItem<5> channel5("Channel 05");
+static MidiRouteMenuItem<6> channel6("Channel 06");
+static MidiRouteMenuItem<7> channel7("Channel 07");
+static MidiRouteMenuItem<8> channel8("Channel 08");
+static MidiRouteMenuItem<9> channel9("Channel 09");
+static MidiRouteMenuItem<10> channel10("Channel 10");
+static MidiRouteMenuItem<11> channel11("Channel 11");
+static MidiRouteMenuItem<12> channel12("Channel 12");
+static MidiRouteMenuItem<13> channel13("Channel 13");
+static MidiRouteMenuItem<14> channel14("Channel 14");
+static MidiRouteMenuItem<15> channel15("Channel 15");
+static MidiRouteMenuItem<16> channel16("Channel 16");
+#endif
+
 // elementy/////////
 
 // project settings
@@ -61,6 +116,13 @@ cMenuItem melPerformanceSource(menuProject, "Performance presets", perfPresDesc,
 cMenuItem melPatternDiv(menuProject, "Pattern divider", pattDivDesc, menuTypeItemListValues, &setupPatternDiv);
 cMenuItem melPadsScale(menuProject, "Notes scale", scaleDesc,  menuTypeItemListTextWithAction, &setupPadsScale);
 cMenuItem melPadsRootNote(menuProject,  "Root note", rootNoteDesc, menuTypeItemListTextWithAction,  &setupPadsRootNote);
+// PNEM: Transpose in scale (pnemTranspose.h)
+const char pnemTransposeDesc[] = { "In scale: turning the jog wheel on notes in the Pattern screen "
+                                   "moves them by steps of the Notes scale from the Root note, a chord "
+                                   "to the next chord of the scale. Chromatic: by semitones, as CE." };
+const char* const pnemTransposeTexts[2] = { "Chromatic", "In scale" };
+const strItemTypeListTextWithAction setupPnemTranspose{ &pnem::transpose::menuValue, 2, pnemTransposeTexts, pnem::transpose::menuChanged };
+cMenuItem melPnemTranspose(menuProject, "Transpose", pnemTransposeDesc, menuTypeItemListTextWithAction, &setupPnemTranspose);
 cMenuItem melPadsLayout(menuProject, "Notes layout", padLayDesc, menuTypeItemListTextWithAction, &setupPadsLayout);
 cMenuItem melAntialiasingEnable(menuProject, "Anti-aliasing", antialDesc, menuTypeItemListTextWithAction, &setupAntialiasing);
 cMenuItem melLimiterMode(menuProject, "Limiter mode", limiterDesc, menuTypeItemListTextWithAction, &setupLimiterMode);
@@ -131,11 +193,33 @@ cMenuItem melPadsBright(menuGeneral,
                         padsBrightDesc,
                         menuTypeItemListTextWithAction,
                         &setupPadsBrightness);
+#ifdef PLATFORM_IMX
+const char* const rootGuideOptions[] = {"On", "Off"};
+const strItemTypeListText setupRootGuide{&mtConfig.general.rootGuideOff, 2, rootGuideOptions};
+cMenuItem melRootGuide(menuGeneral, "Root guide", "Dimly light root notes in Pattern note view.", menuTypeItemListText, &setupRootGuide);
+#endif
+const char* const patternViewChoices[2] = { "4 tracks", "8 tracks" };
+const char pnemEightTrackViewDesc[] = { "Default Pattern width. 4 shows all columns. 8 shows Note and Instr. "
+                                        "Tap Pattern to switch temporarily." };
+const char pnemTrackWrapDesc[] = { "On: Left on the first track goes to the last one, Right on the last "
+                                   "track to the first. Shift + arrows (selections) are as in CE." };
+const strItemTypeListTextWithAction setupPnemEightTrackView{ &pnem::optionMenuValue[pnem::kEightTrackView], 2, patternViewChoices, pnem::optionChanged };
+const strItemTypeListTextWithAction setupPnemTrackWrap{ &pnem::optionMenuValue[pnem::kTrackWrap], 2, onOffStateTexts, pnem::optionChanged };
+cMenuItem melPnemEightTrackView(menuGeneral, "Pattern view", pnemEightTrackViewDesc,
+                                menuTypeItemListTextWithAction, &setupPnemEightTrackView);
+cMenuItem melPnemTrackWrap(menuGeneral, "Track wrap", pnemTrackWrapDesc,
+                           menuTypeItemListTextWithAction, &setupPnemTrackWrap);
 cMenuItem melPadPreview(menuGeneral,
                         "Pads preview",
                         padsPrevDesc,
                         menuTypeItemListText,
                         &setupPadPreviewInPatternEdit);
+const char* const playPadChoices[2] = { "Playhead", "Playing Notes" };
+const strItemTypeListTextWithAction setupPlayPads{ &pnem::optionMenuValue[pnem::kPlayingNotes], 2, playPadChoices, pnem::optionChanged };
+cMenuItem melPlayPads(menuGeneral, "Playback pads",
+                      "During playback, show notes at each track's playhead or triggered notes until "
+                      "release. Pads preview sets which tracks to show. Stopped preview is unchanged.",
+                      menuTypeItemListTextWithAction, &setupPlayPads);
 #endif
 cMenuItem melRecQuantization(menuGeneral,
                              "Recording options",

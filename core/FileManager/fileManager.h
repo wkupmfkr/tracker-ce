@@ -13,6 +13,7 @@
 
 #include "InstrumentCopy.h"
 #include "InstrumentDelete.h"
+#include "InstrumentFileSave.h"
 #include "ProjectOpen.h"
 #include "ProjectSave.h"
 #include "RecordingSave.h"
@@ -61,6 +62,8 @@ enum fileManagerStatus
     fmImportingSampleFromSampleEditor,
     fmReloadingSamples,
     fmDrawingSampleWaveform,
+    fmSplittingSlices,
+    fmSavingInstrumentToFile,
 
     fmLoadEnd,
     fmSaveEnd,
@@ -76,6 +79,7 @@ enum fileManagerStatus
     fmImportSampleFromSampleEditorEnd,
     fmReloadSamplesEnd,
     fmDrawingSampleWaveformEnd,
+    fmSaveInstrumentEnd, // PNEM CE
 
     fmError,
     fmLoadError,
@@ -94,6 +98,7 @@ enum fileManagerStatus
     fmImportSampleFromSampleEditorError,
     fmReloadSamplesError,
     fmDrawingSampleWaveformError,
+    fmSaveInstrumentError, // PNEM CE
 
 };
 
@@ -129,6 +134,8 @@ enum fileManagerOperation
     fmReloadSamples,
 
     fmDrawSampleWaveform,
+    fmSplitSlices,
+    fmSaveInstrumentToFile,
 };
 
 enum enImportModMode
@@ -206,6 +213,7 @@ class cFileManager
     // setery
     void autosaveProjectStruct_ASAP();
 
+    void resetLoadedInstrumentState();
     void stopAudioEngine();
     void startAudioEngine();
 
@@ -283,10 +291,14 @@ class cFileManager
 
     bool reloadSamplesFromWorkspace();
 
+    // PNEM CE: Build kit: the instruments first..last as one Beat Slice .pti at `path`
+    bool saveKitToFile(int first, int last, const char* path);
+
     bool drawSampleWaveform(const char* filePath,
                             std::vector<int8_t*>& lower,
-                            std::vector<int8_t*>& upper);
+                            std::vector<int8_t*>& upper, uint16_t from = 0, uint16_t to = MAX_16BIT);
     uint32_t getImportingSamplesCount();
+    uint32_t getImportingSampleRate();
 
     // to na pozniej \/
 
@@ -453,6 +465,7 @@ class cFileManager
     InstrumentDelete instrumentDelete;
     SampleMemoryReload sampleMemoryReload;
     SampleMemorySave sampleMemorySave;
+    InstrumentFileSave instrumentFileSave; // PNEM CE
     RecordingSave recordingSave;
     int currentPattern = -1; // -1 for asserts
     int loadedPattern = -1;  // -1 for asserts
@@ -461,6 +474,7 @@ class cFileManager
 
     bool stereoSampleMode = false;
     bool workspaceSaveSuspended = false;
+    bool audioPausedByFileManager = false;
 
     // na cele zewnetrzne (popupy itp)
     uint8_t status;

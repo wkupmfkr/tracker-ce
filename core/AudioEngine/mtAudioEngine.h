@@ -62,6 +62,21 @@ class audioEngine
     void connectOutputToExportQueue(AudioOutput* output, ExportQueues* exportQueues);
     void refreshOutputSourceOutsideTheRecorder();
     void forceUsbGainOutsideTheRecorder();
+    // Sources 0..7 are sample tracks and 8..10 are synth parts.
+    // Output indices follow MixerAndFxs (Dry, Delay, Reverb, Line In).
+    static uint16_t patternSoloTracks;
+    static bool patternTrackExcluded(unsigned track) {
+        return patternSoloTracks && !(patternSoloTracks & (1u << track));
+    }
+    uint16_t soloSources = 0;
+    uint8_t soloOutputs = 0;
+    static constexpr uint16_t sampleGroupSolo = 1u << 11;
+    bool sourceExcluded(int n) const {
+        const unsigned mask = (1u << n) | (n < 8 ? sampleGroupSolo : 0u);
+        return (n < 8 && patternTrackExcluded(n)) || (soloSources && !(soloSources & mask));
+    }
+    bool outputExcluded(int n) const { return soloOutputs && !(soloOutputs & (1u << n)); }
+    void refreshBusGains();
     void refreshTrackVolume();
     void refreshReverbVolume();
     void refreshDelayVolume();
@@ -263,6 +278,7 @@ class audioEngine
 class playerEngine
 {
   public:
+    bool sampleVoicePlaying() const { return currentPlayState != 0; }
     playerEngine();
 
     static bool isZeroInPointZone(uint16_t position, uint32_t sampleLength, int16_t* sampleAddress);
@@ -328,7 +344,7 @@ class playerEngine
     uint32_t getEnvelopeGranPosMod();
     uint32_t getEnvelopeGranLenMod();
 
-    uint32_t getEnvelopeWtPosMod();
+    float getEnvelopeWtPosMod();
 
     uint16_t getWavePosition();
     int16_t* getWaveStartAddressIfPlaying(int channel);
@@ -429,7 +445,7 @@ class playerEngine
 
         int8_t fineTune;
         uint16_t glide;
-        uint32_t wavetablePosition;
+        float wavetablePosition;
         uint16_t granularPosition;
         uint16_t granularLength;
         uint8_t volume;
@@ -472,7 +488,7 @@ class playerEngine
         int16_t panning;
         int8_t tune;
         uint8_t volume;
-        uint32_t wavetablePosition;
+        float wavetablePosition;
         uint16_t granularPosition;
 
         uint8_t lfoAmpEnable;
@@ -600,7 +616,7 @@ class playerEngine
     uint32_t refreshRegister;
     uint8_t interfaceEndReleaseFlag = 0;
     uint8_t interfacePlayingEndFlag = 0;
-    uint8_t currentPlayState = 0;
+    volatile uint8_t currentPlayState = 0;
     uint8_t lastPlayState = 0;
 
     uint8_t muteState = 0;

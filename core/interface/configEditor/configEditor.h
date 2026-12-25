@@ -32,7 +32,7 @@ class cConfigEditor : public ModuleBase
 
     cConfigEditor()
     {
-        label[8] = { -1 };
+        for (auto& handle : label) handle = -1;
         editorInstrument = nullptr;
         frameControl = -1;
         popoutWindowLabel = -1;

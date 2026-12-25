@@ -317,7 +317,28 @@ void Interface::hideDisplayShutdown()
     turnOffProgressBar = -1;
 }
 
-// takie różne globalne rzeczy
+// takie r泥섑깋ne globalne rzeczy
+void Interface::showProjectLoadStage(const char* stage, int instrument)
+{
+    // Persistent text: the popup retains this pointer. No dynamic initializer.
+    static char shown[64] = {};
+    if (!fileManagerPopupEnabled)
+        return;
+    char next[64];
+    if (instrument > 0)
+        snprintf(next, sizeof(next), "%s %02d/48", stage, instrument);
+    else
+        snprintf(next, sizeof(next), "%s", stage);
+    if (fileManagerPopupState != 0 && strcmp(shown, next) == 0)
+        return;
+    strcpy(shown, next);
+    fileManagerPopupState = newFileManager.getStatus() == fmLoadingProjectfromWorkspace ? 8 : 9;
+    mtPopups.showProgressPopup(shown);
+    mtPopups.changePopupProgress(newFileManager.getProgress());
+    // Flush before blocking SD/conversion work, not after it returns.
+    display.processDisplayUpdateImmediate();
+}
+
 void Interface::commonThingsUpdate()
 {
     if (songTimer.enabled)
@@ -343,6 +364,7 @@ void Interface::commonThingsUpdate()
                 case fmCopyingInstrumentsInWorkspace: text_index = 5; break;
                 case fmDeleteingInstruments: text_index = 6; break;
                 case fmPreviewSampleFromSd: break;
+                case fmDrawingSampleWaveform: break; // Background waveform redraw has no progress popup.
                 case fmLoadingProjectfromWorkspace: text_index = 8; break;
                 case fmLoadingProjectFromProjects: text_index = 9; break;
                 case fmSavingProjectToWorkspace: break;
@@ -360,6 +382,7 @@ void Interface::commonThingsUpdate()
                 case fmImportingMod: text_index = 21; break;
                 case fmExportingMod: text_index = 22; break;
                 case fmReloadingSamples: text_index = 23; break;
+                case fmSavingInstrumentToFile: text_index = 25; break; // PNEM CE
                 default: text_index = 0; break;
             }
 
@@ -413,7 +436,7 @@ void Interface::processFileManagerPopupProgress(uint8_t status)
         case fmCopyingInstrumentsInWorkspace: break;
         case fmDeleteingInstruments: break;
         case fmPreviewSampleFromSd: break;
-        case fmLoadingProjectfromWorkspace: break;
+        case fmLoadingProjectfromWorkspace: progress = newFileManager.getProgress(); break;
         case fmLoadingProjectFromProjects: progress = newFileManager.getProgress(); break;
         case fmSavingProjectToWorkspace: break;
         case fmSavingProjectToProjects: progress = newFileManager.getProgress(); break;
@@ -431,6 +454,7 @@ void Interface::processFileManagerPopupProgress(uint8_t status)
         case fmImportingSampleFromSampleEditor: break;
         case fmImportingMod: progress = newFileManager.importMod_getProgress(); break;
         case fmExportingMod: progress = newFileManager.exportItFile_getProgress(); break;
+        case fmSavingInstrumentToFile: progress = newFileManager.getProgress(); break; // PNEM CE
         default: break;
     }
 
